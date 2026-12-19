@@ -41,3 +41,39 @@ impl NfiExporter for NullExporter {
         Ok(())
     }
 }
+
+/// Wraps any `NfiExporter` and captures up to `limit` commands in memory for GUI preview
+/// while streaming all commands through to the inner exporter with O(1) memory beyond `limit`.
+pub struct PreviewTeeExporter<E: NfiExporter> {
+    inner: E,
+    limit: usize,
+    pub preview: Vec<NfiCommand>,
+}
+
+impl<E: NfiExporter> PreviewTeeExporter<E> {
+    pub fn new(inner: E, limit: usize) -> Self {
+        Self {
+            inner,
+            limit,
+            preview: Vec::with_capacity(limit.min(4096)),
+        }
+    }
+
+    pub fn into_inner(self) -> (E, Vec<NfiCommand>) {
+        (self.inner, self.preview)
+    }
+}
+
+impl<E: NfiExporter> NfiExporter for PreviewTeeExporter<E> {
+    #[inline]
+    fn write_cmd(&mut self, cmd: &NfiCommand) -> Result<()> {
+        if self.preview.len() < self.limit {
+            self.preview.push(cmd.clone());
+        }
+        self.inner.write_cmd(cmd)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.inner.finish()
+    }
+}

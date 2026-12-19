@@ -1,7 +1,10 @@
+use serde::Serialize;
+
 use crate::config::OpcodeConfig;
 use crate::nfi::addr::{PageTranslator, ResolvedPage, WlType};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[repr(u8)]
 pub enum NfiOpType {
     SingleProg = 0,
@@ -82,7 +85,7 @@ pub enum NfiOpCategory {
     Erase,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NfiCommand {
     pub seq_id: u64,
     pub host_line: u64,

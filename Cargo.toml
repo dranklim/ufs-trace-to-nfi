@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/nfi-core", "crates/nfi-cli"]
+members = ["crates/nfi-core", "crates/nfi-cli", "crates/nfi-gui"]
 resolver = "2"
 
 [workspace.package]

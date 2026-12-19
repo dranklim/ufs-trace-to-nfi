@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 
+use serde::Serialize;
+
 use crate::config::{Page2WlRuleConfig, SimConfig, MAX_PAGE2WL_SEGMENTS};
 use crate::error::{CoreError, Result};
 
 /// WL type encoding matching firmware/algorithm spec:
 /// 0 = SLC (1 page/WL), 1 = MLC (2 pages/WL), 2 = TLC (3 pages/WL), 3 = QLC (4 pages/WL).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[repr(u8)]
 pub enum WlType {
     Slc = 0,

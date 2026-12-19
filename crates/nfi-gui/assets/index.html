@@ -1,0 +1,1151 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>UFS Host-to-NFI 全链路仿真与分析看板</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #121a2f;
+    --panel-2: #18233d;
+    --border: #253456;
+    --text: #e6edf7;
+    --muted: #8ea0c0;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #8b5cf6;
+    --cyan: #06b6d4;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-badge {
+    background: linear-gradient(135deg, #2563eb, #06b6d4);
+    color: #fff;
+    font-weight: 700;
+    font-size: 12px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    letter-spacing: 0.5px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .brand-sub {
+    color: var(--muted);
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: 380px minmax(0, 1fr);
+    min-height: calc(100vh - 53px);
+  }
+  @media (max-width: 1100px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  aside {
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+  }
+  main {
+    padding: 16px 20px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  aside .card {
+    background: var(--panel-2);
+    padding: 12px 14px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-weight: 600;
+    font-size: 13px;
+    margin: 0 0 10px 0;
+    color: #f3f7ff;
+  }
+  .card-title .hint {
+    font-weight: 400;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  label {
+    display: block;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  input[type="text"], input[type="number"], select, textarea {
+    width: 100%;
+    background: #0d1426;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 9px;
+    font-size: 12px;
+    font-family: var(--mono);
+    outline: none;
+  }
+  input:focus, select:focus, textarea:focus {
+    border-color: var(--accent);
+  }
+  textarea {
+    resize: vertical;
+    min-height: 210px;
+    line-height: 1.45;
+  }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; }
+  .row .auto { flex: 0 0 auto; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .btn {
+    border: 1px solid var(--border);
+    background: #1c2a4a;
+    color: var(--text);
+    padding: 7px 11px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background 0.15s, border-color 0.15s;
+    white-space: nowrap;
+  }
+  .btn:hover { background: #263963; border-color: #3b5387; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn-sm { padding: 4px 8px; font-size: 11px; }
+  .btn-run {
+    width: 100%;
+    padding: 10px 14px;
+    font-size: 14px;
+    border-radius: 8px;
+  }
+  .chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .chip {
+    background: #101930;
+    border: 1px solid var(--border);
+    color: #9dc1ff;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-family: var(--mono);
+    cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); background: #172546; }
+  .dropzone {
+    border: 1px dashed #39507f;
+    border-radius: 8px;
+    padding: 10px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 11px;
+    margin-top: 8px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .dropzone.drag { border-color: var(--cyan); background: rgba(6, 182, 212, 0.08); color: var(--text); }
+  .status-bar {
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    background: #0d1426;
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+  }
+  .status-ok { border-color: rgba(16, 185, 129, 0.5); color: #6ee7b7; }
+  .status-err { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+  .status-run { border-color: rgba(59, 130, 246, 0.6); color: #93c5fd; }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi-label { font-size: 11px; color: var(--muted); }
+  .kpi-val {
+    font-size: 21px;
+    font-weight: 700;
+    font-family: var(--mono);
+    margin: 4px 0 2px;
+  }
+  .kpi-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+
+  .charts-grid {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 1320px) {
+    .charts-grid { grid-template-columns: 1fr; }
+  }
+  .tabs {
+    display: inline-flex;
+    background: #0d1426;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .tab {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 4px 9px;
+    border-radius: 4px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .tab.active { background: var(--accent); color: #fff; font-weight: 600; }
+
+  .bar-row {
+    display: grid;
+    grid-template-columns: 105px 1fr 140px;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 7px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .bar-track {
+    height: 18px;
+    background: #0d1426;
+    border: 1px solid #1e2c4a;
+    border-radius: 4px;
+    overflow: hidden;
+    display: flex;
+  }
+  .bar-seg { height: 100%; transition: width 0.25s; }
+  .seg-read { background: #3b82f6; }
+  .seg-prog { background: #10b981; }
+  .seg-erase { background: #f59e0b; }
+  .seg-repeat { background: #f59e0b; }
+  .seg-seq { background: #10b981; }
+  .seg-rand { background: #8b5cf6; }
+  .seg-cyan { background: #06b6d4; }
+  .legend {
+    display: flex;
+    gap: 14px;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+  .heatmap-wrap { overflow-x: auto; }
+  .heatmap {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 3px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .heatmap th { color: var(--muted); font-weight: 500; padding: 3px 6px; text-align: center; }
+  .heatmap th.row-hdr { text-align: left; }
+  .heatmap td {
+    text-align: center;
+    padding: 7px 6px;
+    border-radius: 4px;
+    color: #fff;
+    font-weight: 600;
+  }
+
+  .table-wrap { overflow-x: auto; max-height: 440px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+  table.cmd-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  table.cmd-table th {
+    position: sticky;
+    top: 0;
+    background: #17233f;
+    color: var(--muted);
+    text-align: left;
+    padding: 8px 8px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  table.cmd-table td {
+    padding: 5px 8px;
+    border-bottom: 1px solid #1b2847;
+    white-space: nowrap;
+  }
+  table.cmd-table tr:hover td { background: rgba(59, 130, 246, 0.08); }
+  .badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .b-read { background: rgba(59, 130, 246, 0.2); color: #93c5fd; }
+  .b-prog { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+  .b-prog-end { background: rgba(6, 182, 212, 0.22); color: #67e8f9; }
+  .b-erase { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+  .b-cmd { background: #1e293b; color: #f8fafc; border: 1px solid #334155; }
+  .empty-state {
+    text-align: center;
+    padding: 56px 24px;
+    color: var(--muted);
+  }
+  .checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .checkbox-row input { width: auto; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-badge">UFS → NFI</span>
+    <div>
+      <h1>UFS Host-to-NFI 全链路转换与分析看板</h1>
+      <div class="brand-sub" id="workspaceRoot">loading workspace...</div>
+    </div>
+  </div>
+  <div class="row auto" style="gap:8px;">
+    <button class="btn btn-sm" id="btnDlStats" disabled onclick="downloadStats()">导出 stats.json</button>
+    <button class="btn btn-sm" id="btnDlCsv" disabled onclick="downloadCsv()">下载 NFI CSV</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside>
+    <!-- 1. Trace Input -->
+    <div class="card">
+      <div class="card-title">
+        <span>1. Host Trace 输入</span>
+        <span class="hint">大文件推荐直接选本地路径</span>
+      </div>
+      <label>本地 Trace 路径（零拷贝流式读取）</label>
+      <div class="row">
+        <input type="text" id="tracePath" placeholder="/path/to/ufs-host-trace.txt" />
+        <button class="btn auto" onclick="pickFile('input')">浏览...</button>
+      </div>
+      <div class="chip-list" id="sampleChips"></div>
+      <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
+        或点击 / 拖拽小文件至此直接解析（&lt; 50MB）
+        <input type="file" id="fileInput" style="display:none" accept=".csv,.txt,.log" />
+      </div>
+      <div id="uploadedLabel" style="font-size:11px;color:#67e8f9;margin-top:6px;display:none;font-family:var(--mono);"></div>
+    </div>
+
+    <!-- 2. Run Mode & Output -->
+    <div class="card">
+      <div class="card-title">
+        <span>2. 执行模式与输出</span>
+      </div>
+      <div class="grid-2" style="margin-bottom:8px;">
+        <div>
+          <label>执行模式</label>
+          <select id="runMode" onchange="toggleOutputPath()">
+            <option value="csv">流式导出 CSV + 统计</option>
+            <option value="stats_only">纯统计（零写盘极速）</option>
+          </select>
+        </div>
+        <div>
+          <label>界面预览条数上限</label>
+          <select id="previewLimit">
+            <option value="500">前 500 条</option>
+            <option value="1000" selected>前 1,000 条</option>
+            <option value="3000">前 3,000 条</option>
+          </select>
+        </div>
+      </div>
+      <div id="csvOutWrap" style="margin-bottom:8px;">
+        <label>输出 NFI CSV 路径</label>
+        <div class="row">
+          <input type="text" id="outputCsvPath" placeholder="samples/out_nfi_cmds.csv" />
+          <button class="btn auto" onclick="pickFile('output_csv')">另存为</button>
+        </div>
+      </div>
+      <button class="btn btn-primary btn-run" id="btnRun" onclick="runSimulation()">开始转换与分析</button>
+      <div id="runStatus" class="status-bar" style="margin-top:8px;">就绪：选择 Trace 与 Profile 后点击运行</div>
+    </div>
+
+    <!-- 3. Profile Editor -->
+    <div class="card">
+      <div class="card-title">
+        <span>3. 颗粒与链路配置 (TOML)</span>
+        <button class="btn btn-sm" onclick="validateToml()">校验</button>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <select id="profileSelect" onchange="onProfileSelect()"></select>
+        <button class="btn btn-sm auto" onclick="saveProfilePrompt()">保存</button>
+      </div>
+
+      <div class="grid-3" style="margin-bottom:8px;">
+        <div><label>Channels</label><input type="number" id="qCh" min="1" max="32" onchange="syncQuickToToml('channels', this.value)" /></div>
+        <div><label>CE / CH</label><input type="number" id="qCe" min="1" max="16" onchange="syncQuickToToml('ces_per_channel', this.value)" /></div>
+        <div><label>Die / CE</label><input type="number" id="qDie" min="1" max="16" onchange="syncQuickToToml('dies_per_ce', this.value)" /></div>
+      </div>
+      <div class="grid-3" style="margin-bottom:8px;">
+        <div><label>Planes/Die</label><input type="number" id="qPlane" min="1" max="16" onchange="syncQuickToToml('planes_per_die', this.value)" /></div>
+        <div><label>Blocks/Pl</label><input type="number" id="qBlk" min="1" max="262144" onchange="syncQuickToToml('blocks_per_plane', this.value)" /></div>
+        <div><label>WLs/Block</label><input type="number" id="qWl" min="1" max="262144" onchange="syncQuickToToml('wls_per_block', this.value)" /></div>
+      </div>
+      <div class="grid-2" style="margin-bottom:8px;">
+        <div>
+          <label>读模式 (read_mode)</label>
+          <select id="qReadMode" onchange="syncQuickStrToToml('read_mode', this.value)">
+            <option value="aipr">AIPR 独立读 (默认)</option>
+            <option value="multiplane">Multi-plane 读</option>
+          </select>
+        </div>
+        <div>
+          <label>冷读策略</label>
+          <select id="qColdPolicy" onchange="syncQuickStrToToml('cold_read_policy', this.value)">
+            <option value="deterministic_map">确定性预映射</option>
+            <option value="skip_unmapped">跳过未映射</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid-2" style="margin-bottom:8px;">
+        <label class="checkbox-row"><input type="checkbox" id="qErase" onchange="syncQuickBoolToToml('erase_on_new_block', this.checked)" /> 换块发 Erase</label>
+        <label class="checkbox-row"><input type="checkbox" id="qDout" onchange="syncQuickBoolToToml('emit_read_data_out', this.checked)" /> 拆出 05E0 行</label>
+      </div>
+
+      <label>完整 TOML（支持直接编辑 32 段 page2wl_rules 与指令前缀）</label>
+      <textarea id="tomlEditor" spellcheck="false"></textarea>
+      <div id="tomlMsg" style="font-size:11px;margin-top:6px;font-family:var(--mono);"></div>
+    </div>
+  </aside>
+
+  <main>
+    <div id="emptyState" class="card empty-state">
+      <div style="font-size:16px;color:var(--text);font-weight:600;margin-bottom:6px;">等待运行转换任务</div>
+      <div>在左侧选择样本 Trace（如 <code>ufs-host-trace.txt</code>）或本地大 Trace 文件，点击「开始转换与分析」即可查看全链路统计图表与 NFI 指令流。</div>
+    </div>
+
+    <div id="dashboard" style="display:none;flex-direction:column;gap:16px;">
+      <!-- KPI Row -->
+      <div class="kpi-grid" id="kpiGrid"></div>
+
+      <!-- Charts Row 1: Load Balance + Heatmap -->
+      <div class="charts-grid">
+        <div class="card">
+          <div class="card-title">
+            <span>负载均衡分布</span>
+            <div class="tabs" id="loadTabs">
+              <button class="tab active" onclick="switchLoadDim('channel', this)">Channel</button>
+              <button class="tab" onclick="switchLoadDim('ce', this)">CE</button>
+              <button class="tab" onclick="switchLoadDim('die', this)">Die</button>
+              <button class="tab" onclick="switchLoadDim('plane', this)">Plane</button>
+            </div>
+          </div>
+          <div class="legend">
+            <span><i class="dot seg-read"></i>Read</span>
+            <span><i class="dot seg-prog"></i>Program</span>
+            <span><i class="dot seg-erase"></i>Erase</span>
+          </div>
+          <div id="loadBalanceChart"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Die × Plane 负载热力图</span>
+            <span class="hint" id="heatmapSkewHint"></span>
+          </div>
+          <div class="heatmap-wrap" id="heatmapBox"></div>
+        </div>
+      </div>
+
+      <!-- Charts Row 2: Read Size Distribution + Read Pattern + Op Counts -->
+      <div class="charts-grid">
+        <div class="card">
+          <div class="card-title">
+            <span>读访问特征分布（重复 / 连续 / 随机）</span>
+            <span class="hint">Host 逻辑视角 vs NFI Per-Plane 物理视角</span>
+          </div>
+          <div class="legend">
+            <span><i class="dot seg-repeat"></i>重复读 (Repeat)</span>
+            <span><i class="dot seg-seq"></i>连续读 (Sequential)</span>
+            <span><i class="dot seg-rand"></i>随机读 (Random)</span>
+          </div>
+          <div id="readPatternBox"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>后端读数据量分布 &amp; NFI 指令分布</span>
+          </div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">后端单次读数据量（4KB / 8KB / 12KB / 16KB）</div>
+          <div id="readSizeChart" style="margin-bottom:14px;"></div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">NFI 后端操作指令分布</div>
+          <div id="opDistChart"></div>
+        </div>
+      </div>
+
+      <!-- NFI Command Preview Table -->
+      <div class="card">
+        <div class="card-title">
+          <span>NFI 物理命令流预览 <span class="hint" id="previewMeta"></span></span>
+          <div class="row auto" style="gap:6px;">
+            <select id="fOp" onchange="applyFilter()" style="width:140px;"><option value="">全部 Op Type</option></select>
+            <select id="fCh" onchange="applyFilter()" style="width:86px;"><option value="">全部 CH</option></select>
+            <select id="fPlane" onchange="applyFilter()" style="width:96px;"><option value="">全部 Plane</option></select>
+            <input type="text" id="fSearch" placeholder="搜指令/GLPA/行号..." oninput="applyFilter()" style="width:155px;" />
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="cmd-table">
+            <thead>
+              <tr>
+                <th>Seq</th>
+                <th>Host Line</th>
+                <th>Op Type</th>
+                <th>NAND Cmd</th>
+                <th>MP Grp</th>
+                <th>CH/CE/D/P</th>
+                <th>Block</th>
+                <th>Page</th>
+                <th>WL (Type/Idx/Off)</th>
+                <th>Mask</th>
+                <th>GLPA (4K Cnt)</th>
+                <th>Flags</th>
+              </tr>
+            </thead>
+            <tbody id="cmdTbody"></tbody>
+          </table>
+        </div>
+        <div class="row" style="margin-top:10px;justify-content:space-between;">
+          <div id="pageInfo" style="font-size:11px;color:var(--muted);font-family:var(--mono);"></div>
+          <div class="row auto" style="gap:6px;">
+            <button class="btn btn-sm" id="btnPrev" onclick="changePage(-1)">上一页</button>
+            <button class="btn btn-sm" id="btnNext" onclick="changePage(1)">下一页</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+const STATE = {
+  workspace: null,
+  profiles: [],
+  uploadedText: null,
+  uploadedName: null,
+  pollTimer: null,
+  lastJob: null,
+  loadDim: 'channel',
+  filteredCmds: [],
+  page: 0,
+  pageSize: 50,
+};
+
+async function init() {
+  const res = await fetch('/api/workspace');
+  const data = await res.json();
+  STATE.workspace = data;
+  STATE.profiles = data.profiles || [];
+  document.getElementById('workspaceRoot').textContent = data.root_dir;
+
+  const sel = document.getElementById('profileSelect');
+  sel.innerHTML = '';
+  STATE.profiles.forEach((p, idx) => {
+    const opt = document.createElement('option');
+    opt.value = idx;
+    opt.textContent = p.filename;
+    sel.appendChild(opt);
+  });
+  if (STATE.profiles.length > 0) {
+    loadProfileIntoEditor(STATE.profiles[0]);
+  }
+
+  const chips = document.getElementById('sampleChips');
+  chips.innerHTML = '';
+  (data.samples || []).forEach((s, idx) => {
+    const el = document.createElement('span');
+    el.className = 'chip';
+    el.textContent = `${s.filename} (${fmtBytes(s.size_bytes)})`;
+    el.onclick = () => {
+      STATE.uploadedText = null;
+      STATE.uploadedName = null;
+      document.getElementById('uploadedLabel').style.display = 'none';
+      document.getElementById('tracePath').value = s.path;
+      if (!document.getElementById('outputCsvPath').value) {
+        document.getElementById('outputCsvPath').value = `${data.root_dir}/samples/out_nfi_cmds.csv`;
+      }
+    };
+    chips.appendChild(el);
+    if (idx === 0) {
+      document.getElementById('tracePath').value = s.path;
+      document.getElementById('outputCsvPath').value = `${data.root_dir}/samples/out_nfi_cmds.csv`;
+    }
+  });
+
+  setupDropzone();
+  // Check if a job already finished
+  const st = await (await fetch('/api/status')).json();
+  if (st.phase === 'done' && st.stats) {
+    STATE.lastJob = st;
+    renderDashboard(st);
+  }
+}
+
+function setupDropzone() {
+  const dz = document.getElementById('dropzone');
+  const fi = document.getElementById('fileInput');
+  const handleFile = (file) => {
+    if (!file) return;
+    if (file.size > 50 * 1024 * 1024) {
+      setStatus('大于 50MB 的 Trace 请直接使用上方「浏览...」选本地路径零拷贝直读', 'err');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      STATE.uploadedText = reader.result;
+      STATE.uploadedName = file.name;
+      document.getElementById('tracePath').value = '';
+      const lbl = document.getElementById('uploadedLabel');
+      lbl.textContent = `已加载拖拽文件: ${file.name} (${fmtBytes(file.size)})`;
+      lbl.style.display = 'block';
+    };
+    reader.readAsText(file);
+  };
+  fi.onchange = (e) => handleFile(e.target.files[0]);
+  dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
+  dz.ondragleave = () => dz.classList.remove('drag');
+  dz.ondrop = (e) => {
+    e.preventDefault();
+    dz.classList.remove('drag');
+    handleFile(e.dataTransfer.files[0]);
+  };
+}
+
+function onProfileSelect() {
+  const idx = Number(document.getElementById('profileSelect').value);
+  if (STATE.profiles[idx]) loadProfileIntoEditor(STATE.profiles[idx]);
+}
+
+function loadProfileIntoEditor(p) {
+  document.getElementById('tomlEditor').value = p.toml_raw;
+  if (p.config) {
+    document.getElementById('qCh').value = p.config.nand.channels;
+    document.getElementById('qCe').value = p.config.nand.ces_per_channel;
+    document.getElementById('qDie').value = p.config.nand.dies_per_ce;
+    document.getElementById('qPlane').value = p.config.nand.planes_per_die;
+    document.getElementById('qBlk').value = p.config.nand.blocks_per_plane;
+    document.getElementById('qWl').value = p.config.nand.wls_per_block;
+    document.getElementById('qReadMode').value = p.config.ftl.read_mode;
+    document.getElementById('qColdPolicy').value = p.config.ftl.cold_read_policy;
+    document.getElementById('qErase').checked = !!p.config.ftl.erase_on_new_block;
+    document.getElementById('qDout').checked = !!p.config.ftl.emit_read_data_out;
+  }
+  document.getElementById('tomlMsg').textContent = p.parse_error ? `错误: ${p.parse_error}` : '';
+}
+
+function syncQuickToToml(key, val) {
+  const ta = document.getElementById('tomlEditor');
+  const re = new RegExp(`^(${key}\\s*=\\s*)\\d+`, 'm');
+  if (re.test(ta.value)) ta.value = ta.value.replace(re, `$1${val}`);
+}
+
+function syncQuickStrToToml(key, val) {
+  const ta = document.getElementById('tomlEditor');
+  const re = new RegExp(`^(${key}\\s*=\\s*)"[^"]*"`, 'm');
+  if (re.test(ta.value)) ta.value = ta.value.replace(re, `$1"${val}"`);
+}
+
+function syncQuickBoolToToml(key, val) {
+  const ta = document.getElementById('tomlEditor');
+  const re = new RegExp(`^(${key}\\s*=\\s*)(true|false)`, 'm');
+  if (re.test(ta.value)) ta.value = ta.value.replace(re, `$1${val ? 'true' : 'false'}`);
+}
+
+function toggleOutputPath() {
+  const mode = document.getElementById('runMode').value;
+  document.getElementById('csvOutWrap').style.display = mode === 'csv' ? 'block' : 'none';
+}
+
+async function pickFile(kind) {
+  const res = await fetch('/api/pick-file', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind }),
+  });
+  const data = await res.json();
+  if (data.ok && data.path) {
+    if (kind === 'input') {
+      STATE.uploadedText = null;
+      STATE.uploadedName = null;
+      document.getElementById('uploadedLabel').style.display = 'none';
+      document.getElementById('tracePath').value = data.path;
+    } else if (kind === 'output_csv') {
+      document.getElementById('outputCsvPath').value = data.path;
+    }
+  }
+}
+
+async function validateToml() {
+  const toml_raw = document.getElementById('tomlEditor').value;
+  const res = await fetch('/api/profiles/validate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ toml_raw }),
+  });
+  const data = await res.json();
+  const el = document.getElementById('tomlMsg');
+  if (data.ok) {
+    el.style.color = '#6ee7b7';
+    el.textContent = `✓ 配置校验通过 (${data.config.profile.name})`;
+    loadProfileIntoEditor({ toml_raw, config: data.config, parse_error: null });
+  } else {
+    el.style.color = '#fca5a5';
+    el.textContent = `✗ ${data.error}`;
+  }
+}
+
+async function saveProfilePrompt() {
+  const sel = document.getElementById('profileSelect');
+  const curName = STATE.profiles[Number(sel.value)]?.filename || 'custom_profile.toml';
+  const name = prompt('输入保存的 Profile 文件名（保存在 profiles/ 目录下）：', curName);
+  if (!name) return;
+  const toml_raw = document.getElementById('tomlEditor').value;
+  const res = await fetch('/api/profiles/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: name, toml_raw }),
+  });
+  const data = await res.json();
+  const el = document.getElementById('tomlMsg');
+  if (data.ok) {
+    el.style.color = '#6ee7b7';
+    el.textContent = `✓ 已保存: ${data.path}`;
+    await init();
+  } else {
+    el.style.color = '#fca5a5';
+    el.textContent = `✗ 保存失败: ${data.error}`;
+  }
+}
+
+function setStatus(text, cls) {
+  const el = document.getElementById('runStatus');
+  el.textContent = text;
+  el.className = 'status-bar' + (cls ? ` status-${cls}` : '');
+}
+
+async function runSimulation() {
+  const btn = document.getElementById('btnRun');
+  btn.disabled = true;
+  setStatus('正在启动转换任务...', 'run');
+
+  const payload = {
+    profile_toml: document.getElementById('tomlEditor').value,
+    trace_path: document.getElementById('tracePath').value || null,
+    trace_inline: STATE.uploadedText,
+    trace_filename: STATE.uploadedName,
+    mode: document.getElementById('runMode').value,
+    output_csv_path: document.getElementById('outputCsvPath').value || null,
+    preview_limit: Number(document.getElementById('previewLimit').value),
+  };
+
+  try {
+    const res = await fetch('/api/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      setStatus(`错误: ${data.error}`, 'err');
+      btn.disabled = false;
+      return;
+    }
+    startPolling();
+  } catch (err) {
+    setStatus(`请求失败: ${err}`, 'err');
+    btn.disabled = false;
+  }
+}
+
+function startPolling() {
+  if (STATE.pollTimer) clearInterval(STATE.pollTimer);
+  STATE.pollTimer = setInterval(async () => {
+    const st = await (await fetch('/api/status')).json();
+    if (st.phase === 'running') {
+      const rate = st.elapsed_ms > 0 ? Math.round((st.host_events / st.elapsed_ms) * 1000) : 0;
+      setStatus(
+        `运行中... Host ${st.host_events.toLocaleString()} 行 → NFI ${st.nfi_cmds.toLocaleString()} 条 (${(st.elapsed_ms/1000).toFixed(2)}s, ${rate.toLocaleString()} 行/s)`,
+        'run'
+      );
+    } else {
+      clearInterval(STATE.pollTimer);
+      STATE.pollTimer = null;
+      document.getElementById('btnRun').disabled = false;
+      if (st.phase === 'done') {
+        STATE.lastJob = st;
+        const rate = st.elapsed_ms > 0 ? Math.round((st.host_events / st.elapsed_ms) * 1000) : 0;
+        setStatus(
+          `✓ 完成 (${st.elapsed_ms.toFixed(1)} ms, ${rate.toLocaleString()} 行/s) · NFI ${st.nfi_cmds.toLocaleString()} 条`,
+          'ok'
+        );
+        renderDashboard(st);
+      } else if (st.phase === 'error') {
+        setStatus(`✗ 失败: ${st.error_message}`, 'err');
+      }
+    }
+  }, 150);
+}
+
+function renderDashboard(job) {
+  const s = job.stats;
+  if (!s) return;
+
+  document.getElementById('emptyState').style.display = 'none';
+  document.getElementById('dashboard').style.display = 'flex';
+  document.getElementById('btnDlStats').disabled = false;
+  document.getElementById('btnDlCsv').disabled = !job.output_csv_path;
+
+  // KPI cards
+  const rate = job.elapsed_ms > 0 ? Math.round((s.host.total_events / job.elapsed_ms) * 1000) : 0;
+  const skewColor = s.nfi.die_skew_pct <= 5 ? '#10b981' : (s.nfi.die_skew_pct <= 15 ? '#f59e0b' : '#ef4444');
+  const kpis = [
+    {
+      label: 'Host 总事件',
+      val: s.host.total_events.toLocaleString(),
+      sub: `R:${s.host.read_cmds} W:${s.host.write_cmds} U:${s.host.unmap_cmds} S:${s.host.sync_cmds} F:${s.host.filtered_cmds}`,
+    },
+    {
+      label: 'NFI 物理命令总数',
+      val: s.nfi.total_cmds.toLocaleString(),
+      sub: `${job.elapsed_ms.toFixed(1)} ms · ${rate.toLocaleString()} 行/s`,
+    },
+    {
+      label: '负载偏斜度 (Skew)',
+      val: `<span style="color:${skewColor}">${s.nfi.die_skew_pct.toFixed(2)}%</span>`,
+      sub: `CH ${s.nfi.channel_skew_pct.toFixed(2)}% · CE ${s.nfi.ce_skew_pct.toFixed(2)}% · Die ${s.nfi.die_skew_pct.toFixed(2)}%`,
+    },
+    {
+      label: 'FTL 写 PU & 开块',
+      val: `${s.ftl.pu_flushed_count.toLocaleString()} PU`,
+      sub: `SB:${s.ftl.superblocks_opened} · Dummy:${s.ftl.dummy_pad_4k_units}x4K · L2P:${s.ftl.l2p_allocated_chunks}块`,
+    },
+    {
+      label: '读缓存 & 冷读 (4KB)',
+      val: `${s.ftl.warm_read_4k_units.toLocaleString()}`,
+      sub: `WB命中:${s.ftl.wb_read_hit_4k_units} · 冷读:${s.ftl.cold_read_4k_units.toLocaleString()}`,
+    },
+    {
+      label: '同 Plane 重复读',
+      val: `${s.nfi.read_pattern.repeat_same_page_cmds.toLocaleString()}`,
+      sub: `全局相邻:${s.nfi.read_pattern.global_consecutive_same_page_cmds} · 顺序:${s.nfi.read_pattern.sequential_next_page_cmds.toLocaleString()}`,
+    },
+  ];
+  document.getElementById('kpiGrid').innerHTML = kpis.map(k => `
+    <div class="kpi">
+      <div class="kpi-label">${k.label}</div>
+      <div class="kpi-val">${k.val}</div>
+      <div class="kpi-sub">${k.sub}</div>
+    </div>
+  `).join('');
+
+  renderLoadBalance(s);
+  renderHeatmap(s);
+  renderReadPattern(s);
+  renderReadSizeDist(s);
+  renderOpDist(s);
+  initCmdPreview(job.preview_cmds || [], s.nfi.total_cmds);
+}
+
+function switchLoadDim(dim, btn) {
+  STATE.loadDim = dim;
+  document.querySelectorAll('#loadTabs .tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  if (STATE.lastJob?.stats) renderLoadBalance(STATE.lastJob.stats);
+}
+
+function renderLoadBalance(s) {
+  const map = STATE.loadDim === 'channel' ? s.nfi.per_channel
+            : STATE.loadDim === 'ce' ? s.nfi.per_ce
+            : STATE.loadDim === 'die' ? s.nfi.per_die
+            : s.nfi.per_plane;
+  const entries = Object.entries(map || {});
+  const maxVal = Math.max(1, ...entries.map(([, v]) => v.total_ops));
+  const prefix = STATE.loadDim === 'channel' ? 'CH' : STATE.loadDim === 'plane' ? 'Plane ' : '';
+
+  document.getElementById('loadBalanceChart').innerHTML = entries.map(([k, v]) => {
+    const rW = (v.read_ops / maxVal) * 100;
+    const pW = (v.prog_ops / maxVal) * 100;
+    const eW = (v.erase_ops / maxVal) * 100;
+    return `
+      <div class="bar-row" title="Read: ${v.read_ops} (${v.read_4k_units}x4K) | Prog: ${v.prog_ops} (${v.prog_4k_units}x4K) | Erase: ${v.erase_ops}">
+        <div>${prefix}${k}</div>
+        <div class="bar-track">
+          <div class="bar-seg seg-read" style="width:${rW.toFixed(2)}%"></div>
+          <div class="bar-seg seg-prog" style="width:${pW.toFixed(2)}%"></div>
+          <div class="bar-seg seg-erase" style="width:${eW.toFixed(2)}%"></div>
+        </div>
+        <div style="text-align:right;color:var(--muted)">${v.total_ops.toLocaleString()} (R${v.read_ops}/P${v.prog_ops}/E${v.erase_ops})</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderHeatmap(s) {
+  const dp = s.nfi.per_die_plane || {};
+  const rows = Object.entries(dp);
+  if (rows.length === 0) return;
+  const planes = rows[0][1].length;
+  const allVals = rows.flatMap(([, arr]) => arr);
+  const minV = Math.min(...allVals);
+  const maxV = Math.max(1, ...allVals);
+  document.getElementById('heatmapSkewHint').textContent = `范围 ${minV.toLocaleString()} ~ ${maxV.toLocaleString()}`;
+
+  let html = `<table class="heatmap"><thead><tr><th class="row-hdr">Die \\ Plane</th>`;
+  for (let p = 0; p < planes; p++) html += `<th>P${p}</th>`;
+  html += `</tr></thead><tbody>`;
+  rows.forEach(([die, arr]) => {
+    html += `<tr><th class="row-hdr">${die}</th>`;
+    arr.forEach(v => {
+      const ratio = maxV === minV ? 0.65 : (v - minV) / (maxV - minV);
+      const alpha = (0.22 + ratio * 0.68).toFixed(2);
+      const hue = Math.round(215 - ratio * 55); // blue -> teal/green
+      html += `<td style="background:hsla(${hue},78%,46%,${alpha})" title="${die} Plane ops: ${v}">${v.toLocaleString()}</td>`;
+    });
+    html += `</tr>`;
+  });
+  html += `</tbody></table>`;
+  document.getElementById('heatmapBox').innerHTML = html;
+}
+
+function renderReadPattern(s) {
+  const hp = s.host.read_pattern;
+  const np = s.nfi.read_pattern;
+  const hTot = Math.max(1, hp.repeat_cmds + hp.sequential_cmds + hp.random_cmds);
+  const nTot = Math.max(1, np.repeat_same_page_cmds + np.sequential_next_page_cmds + np.random_cmds);
+  const pct = (v, t) => ((v / t) * 100).toFixed(2);
+
+  const renderGroup = (title, rep, seq, rnd, tot, extra) => `
+    <div style="margin-bottom:14px;">
+      <div style="display:flex;justify-content:space-between;margin-bottom:5px;font-size:12px;">
+        <strong>${title}</strong>
+        <span style="color:var(--muted);font-family:var(--mono)">${extra}</span>
+      </div>
+      <div class="bar-track" style="height:22px;margin-bottom:6px;">
+        <div class="bar-seg seg-repeat" style="width:${pct(rep, tot)}%" title="Repeat: ${rep}"></div>
+        <div class="bar-seg seg-seq" style="width:${pct(seq, tot)}%" title="Sequential: ${seq}"></div>
+        <div class="bar-seg seg-rand" style="width:${pct(rnd, tot)}%" title="Random: ${rnd}"></div>
+      </div>
+      <div class="grid-3" style="font-family:var(--mono);font-size:11px;color:var(--muted);">
+        <div>重复: <b style="color:#fcd34d">${rep.toLocaleString()}</b> (${pct(rep, tot)}%)</div>
+        <div>连续: <b style="color:#6ee7b7">${seq.toLocaleString()}</b> (${pct(seq, tot)}%)</div>
+        <div>随机: <b style="color:#c4b5fd">${rnd.toLocaleString()}</b> (${pct(rnd, tot)}%)</div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('readPatternBox').innerHTML =
+    renderGroup(
+      'Host 逻辑读命令流',
+      hp.repeat_cmds, hp.sequential_cmds, hp.random_cmds, hTot,
+      `总计 ${(hp.repeat_cmds+hp.sequential_cmds+hp.random_cmds).toLocaleString()} 条`
+    ) +
+    renderGroup(
+      'NFI 物理读（Per-Plane）',
+      np.repeat_same_page_cmds, np.sequential_next_page_cmds, np.random_cmds, nTot,
+      `全局相邻同页重复: ${np.global_consecutive_same_page_cmds.toLocaleString()}`
+    );
+}
+
+function renderReadSizeDist(s) {
+  const entries = Object.entries(s.nfi.read_size_dist_kb || {});
+  const total = Math.max(1, entries.reduce((a, [, v]) => a + v, 0));
+  document.getElementById('readSizeChart').innerHTML = entries.map(([kb, cnt]) => {
+    const pct = (cnt / total) * 100;
+    return `
+      <div class="bar-row" style="grid-template-columns:60px 1fr 125px;">
+        <div>${kb} KB</div>
+        <div class="bar-track"><div class="bar-seg seg-cyan" style="width:${pct.toFixed(2)}%"></div></div>
+        <div style="text-align:right;color:var(--muted)">${cnt.toLocaleString()} (${pct.toFixed(2)}%)</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderOpDist(s) {
+  const entries = Object.entries(s.nfi.op_counts || {});
+  const maxV = Math.max(1, ...entries.map(([, v]) => v));
+  document.getElementById('opDistChart').innerHTML = entries.map(([op, cnt]) => {
+    const w = (cnt / maxV) * 100;
+    const cls = op.includes('READ') ? 'seg-read' : op.includes('ERASE') ? 'seg-erase' : 'seg-prog';
+    return `
+      <div class="bar-row" style="grid-template-columns:135px 1fr 85px;">
+        <div>${op}</div>
+        <div class="bar-track"><div class="bar-seg ${cls}" style="width:${w.toFixed(2)}%"></div></div>
+        <div style="text-align:right;color:var(--muted)">${cnt.toLocaleString()}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function initCmdPreview(cmds, totalCmds) {
+  document.getElementById('previewMeta').textContent =
+    `(已载入前 ${cmds.length.toLocaleString()} 条 / 共 ${totalCmds.toLocaleString()} 条)`;
+
+  const ops = [...new Set(cmds.map(c => c.op_type))].sort();
+  const chs = [...new Set(cmds.map(c => c.ch))].sort((a,b) => a-b);
+  const planes = [...new Set(cmds.map(c => c.plane))].sort((a,b) => a-b);
+
+  fillSelect('fOp', '全部 Op Type', ops);
+  fillSelect('fCh', '全部 CH', chs.map(c => ({ v: String(c), t: `CH${c}` })));
+  fillSelect('fPlane', '全部 Plane', planes.map(p => ({ v: String(p), t: `Plane ${p}` })));
+  applyFilter();
+}
+
+function fillSelect(id, label, items) {
+  const el = document.getElementById(id);
+  el.innerHTML = `<option value="">${label}</option>`;
+  items.forEach(it => {
+    const o = document.createElement('option');
+    if (typeof it === 'object') { o.value = it.v; o.textContent = it.t; }
+    else { o.value = it; o.textContent = it; }
+    el.appendChild(o);
+  });
+}
+
+function applyFilter() {
+  const all = STATE.lastJob?.preview_cmds || [];
+  const fOp = document.getElementById('fOp').value;
+  const fCh = document.getElementById('fCh').value;
+  const fPlane = document.getElementById('fPlane').value;
+  const q = document.getElementById('fSearch').value.trim().toLowerCase();
+
+  STATE.filteredCmds = all.filter(c => {
+    if (fOp && c.op_type !== fOp) return false;
+    if (fCh !== '' && String(c.ch) !== fCh) return false;
+    if (fPlane !== '' && String(c.plane) !== fPlane) return false;
+    if (q) {
+      const hay = `${c.seq_id} ${c.host_line} ${c.op_type} ${c.nand_cmd} ${c.glpa_start ?? ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  STATE.page = 0;
+  renderCmdTable();
+}
+
+function changePage(delta) {
+  const maxPage = Math.max(0, Math.ceil(STATE.filteredCmds.length / STATE.pageSize) - 1);
+  STATE.page = Math.min(maxPage, Math.max(0, STATE.page + delta));
+  renderCmdTable();
+}
+
+function renderCmdTable() {
+  const start = STATE.page * STATE.pageSize;
+  const slice = STATE.filteredCmds.slice(start, start + STATE.pageSize);
+  const badgeCls = (op) => {
+    if (op.includes('READ')) return 'b-read';
+    if (op.includes('ERASE')) return 'b-erase';
+    if (op.includes('PAGE_END')) return 'b-prog-end';
+    return 'b-prog';
+  };
+  document.getElementById('cmdTbody').innerHTML = slice.map(c => `
+    <tr>
+      <td>${c.seq_id}</td>
+      <td>${c.host_line}${c.host_tag != null ? ` <span style="color:var(--muted)">#${c.host_tag}</span>` : ''}</td>
+      <td><span class="badge ${badgeCls(c.op_type)}">${c.op_type}</span></td>
+      <td><span class="badge b-cmd">${c.nand_cmd}</span></td>
+      <td>${c.mp_group_id}</td>
+      <td>${c.ch}/${c.ce}/${c.die}/${c.plane}</td>
+      <td>${c.block}</td>
+      <td>${c.gppa_page}</td>
+      <td>${c.wl_type} · WL${c.wl_idx} · P${c.page_offset}</td>
+      <td>0x${c.sector_mask.toString(16).toUpperCase()}</td>
+      <td>${c.glpa_start != null ? `${c.glpa_start} (${c.glpa_count})` : '-'}</td>
+      <td>${c.is_cold_read ? 'COLD ' : ''}${c.is_dummy ? 'DUMMY' : ''}</td>
+    </tr>
+  `).join('');
+
+  const total = STATE.filteredCmds.length;
+  const maxPage = Math.max(1, Math.ceil(total / STATE.pageSize));
+  document.getElementById('pageInfo').textContent =
+    `筛选命中 ${total.toLocaleString()} 条 · 第 ${STATE.page + 1} / ${maxPage} 页`;
+  document.getElementById('btnPrev').disabled = STATE.page <= 0;
+  document.getElementById('btnNext').disabled = STATE.page + 1 >= maxPage;
+}
+
+function downloadStats() { window.location.href = '/api/download/stats'; }
+function downloadCsv() { window.location.href = '/api/download/csv'; }
+function fmtBytes(b) {
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b/1024).toFixed(1)} KB`;
+  return `${(b/1024/1024).toFixed(1)} MB`;
+}
+
+init();
+</script>
+</body>
+</html>

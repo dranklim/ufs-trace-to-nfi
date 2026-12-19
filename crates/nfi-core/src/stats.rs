@@ -106,6 +106,8 @@ pub struct NfiStats {
     pub per_ce: BTreeMap<String, TargetLoad>,
     pub per_die: BTreeMap<String, TargetLoad>,
     pub per_plane: BTreeMap<u16, TargetLoad>,
+    /// Die -> per-plane total op counts (for Die × Plane load heatmap)
+    pub per_die_plane: BTreeMap<String, Vec<u64>>,
     pub channel_skew_pct: f64,
     pub ce_skew_pct: f64,
     pub die_skew_pct: f64,
@@ -160,6 +162,8 @@ pub struct SimStats {
     die_loads: Vec<TargetLoad>,
     #[serde(skip)]
     plane_loads: Vec<TargetLoad>,
+    #[serde(skip)]
+    die_plane_ops: Vec<u64>,
     pub host: HostStats,
     pub ftl: FtlStats,
     pub nfi: NfiStats,
@@ -193,6 +197,7 @@ impl SimStats {
             ce_loads: vec![TargetLoad::default(); total_ces],
             die_loads: vec![TargetLoad::default(); total_dies],
             plane_loads: vec![TargetLoad::default(); planes_per_die],
+            die_plane_ops: vec![0; total_planes],
             host: HostStats::default(),
             ftl: FtlStats::default(),
             nfi: NfiStats::default(),
@@ -323,6 +328,9 @@ impl SimStats {
         if let Some(load) = self.plane_loads.get_mut(plane) {
             load.record(cat, cmd.glpa_count);
         }
+        if let Some(cell) = self.die_plane_ops.get_mut(plane_global_idx) {
+            *cell += 1;
+        }
     }
 
     /// Materialize serializable maps and skew percentages once after streaming completes.
@@ -372,6 +380,21 @@ impl SimStats {
         self.nfi.per_plane.clear();
         for (p, load) in self.plane_loads.iter().enumerate() {
             self.nfi.per_plane.insert(p as u16, load.clone());
+        }
+
+        self.nfi.per_die_plane.clear();
+        for ch in 0..self.channels {
+            for ce in 0..self.ces_per_channel {
+                for die in 0..self.dies_per_ce {
+                    let die_idx = (ch * self.ces_per_channel + ce) * self.dies_per_ce + die;
+                    let start = die_idx * self.planes_per_die;
+                    let end = start + self.planes_per_die;
+                    self.nfi.per_die_plane.insert(
+                        format!("CH{ch}_CE{ce}_D{die}"),
+                        self.die_plane_ops[start..end].to_vec(),
+                    );
+                }
+            }
         }
 
         self.nfi.channel_skew_pct =

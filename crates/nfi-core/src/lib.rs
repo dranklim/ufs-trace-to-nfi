@@ -19,12 +19,31 @@ use ftl::engine::FtlEngine;
 use parser::{HostEvent, TraceParser};
 use stats::SimStats;
 
+/// Periodic progress snapshot emitted during streaming pipeline execution.
+#[derive(Debug, Clone, Copy)]
+pub struct ProgressSnapshot {
+    pub host_events: u64,
+    pub nfi_cmds: u64,
+}
+
 /// Run full streaming Host -> FE -> FTL -> NFI pipeline from a reader into any `NfiExporter`.
 pub fn run_pipeline<R: Read, E: NfiExporter>(
     cfg: &SimConfig,
     reader: R,
     exporter: &mut E,
 ) -> Result<SimStats> {
+    run_pipeline_with_progress(cfg, reader, exporter, |_| {})
+}
+
+/// Run full streaming pipeline while invoking `on_progress` every `PROGRESS_INTERVAL` host events.
+pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnapshot)>(
+    cfg: &SimConfig,
+    reader: R,
+    exporter: &mut E,
+    mut on_progress: F,
+) -> Result<SimStats> {
+    const PROGRESS_INTERVAL: u64 = 10_000;
+
     let mut parser = TraceParser::from_reader_with_config(reader, cfg)?;
     let fe = Frontend::new(cfg);
     let mut ftl = FtlEngine::new(cfg.clone())?;
@@ -48,11 +67,21 @@ pub fn run_pipeline<R: Read, E: NfiExporter>(
                 }
             }
         }
+        if stats.host.total_events % PROGRESS_INTERVAL == 0 {
+            on_progress(ProgressSnapshot {
+                host_events: stats.host.total_events,
+                nfi_cmds: stats.nfi.total_cmds,
+            });
+        }
     }
 
     ftl.finish(exporter, &mut stats)?;
     exporter.finish()?;
     stats.finalize();
+    on_progress(ProgressSnapshot {
+        host_events: stats.host.total_events,
+        nfi_cmds: stats.nfi.total_cmds,
+    });
     Ok(stats)
 }
 

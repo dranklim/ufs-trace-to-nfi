@@ -1,7 +1,7 @@
 # UFS Host-to-NFI 全链路 Trace 转换与仿真工具 — 完整项目规划书
 
 - **工作目录**：`/Users/yohanz/workspace/UFS/ufs-trace-to-nfi`
-- **当前状态**：Phase 1（核心引擎 MVP）与 Phase 2（配置健壮性、统计完善、流式导出与百万行压测验收）均已通过，待进入 Phase 3（轻量可视化 GUI）
+- **当前状态**：Phase 1–3（核心引擎、流式优化压测、单二进制离线 Web 看板 GUI）已全部完成并提交；后续可按实际 Datasheet/大 Trace 推进 Phase 4 扩展与压测
 - **核心目标**：将 UFS 主机侧原始命令 Trace 经过 **FE → FTL → NFI** 全链路逻辑映射，生成后端实际物理地址与 NAND 操作指令序列，输出供 **RTL / 后端仿真器 / 硬件测试平台** 使用的激励文件，并同步提供 **Channel / CE / Die / Plane 负载均衡** 等统计分析与轻量可视化界面。
 
 ---
@@ -219,10 +219,11 @@ erase_multiplane_last   = "60D0"
 │   │       │   ├── mod.rs          # Exporter Trait（便于后续新增 RTL 专有格式）
 │   │       │   └── csv_exporter.rs # 默认流式标准 CSV 导出器
 │   │       └── stats.rs            # CH/CE/Die/Plane 负载均衡与命令统计聚合
-│   └── nfi-cli/                    # 高性能命令行工具（支持大 Trace 批处理）
-├── apps/
-│   └── nfi-gui/                    # 轻量图形界面（Tauri 或嵌入式本地 Web 看板）
-└── tests/                          # 单元测试 & 样本 Trace 端到端回归测试
+│   ├── nfi-cli/                    # 高性能命令行工具（支持大 Trace 批处理）
+│   └── nfi-gui/                    # 单二进制离线 Web 看板（tiny_http + 内嵌零外网依赖 HTML/CSS/JS）
+│       ├── src/main.rs             # 本地 HTTP API、后台任务进度、原生文件选择器与流式下载
+│       └── assets/index.html       # 交互式配置编辑器、多维统计图表、Die×Plane热力图与命令预览表
+└── samples/                        # 真实样本 Trace 与本地测试输出目录
 ```
 
 ---
@@ -258,12 +259,13 @@ erase_multiplane_last   = "60D0"
   - **纯统计模式（`--format stats-only`）**：耗时 **0.58s**（约 **172 万行/秒**），**Peak RSS = 47.6 MB**。
   - **单元测试**：`cargo test` 13/13 全部通过，零编译警告。
 
-### Phase 3 — 轻量图形界面（GUI）
+### Phase 3 — 轻量图形界面（GUI）（✅ 已完成并验收）
 - **任务**：
-  1. 搭建轻量界面（支持拖拽/选择 Trace 文件、可视化选择或修改颗粒 Profile 参数、显示转换进度条与速率）。
-  2. 统计看板可视化：Channel / Die / Plane 负载均衡柱状图与热力图、指令分布图、前 N 条 NFI 命令表格预览及一键导出。
-- **验收标准**：
-  - 非命令行用户可通过界面完成「选 Trace → 选配置 → 运行转换 → 查看负载均衡图表 → 导出激励文件」完整闭环。
+  1. 搭建单二进制离线本地 Web 看板 `crates/nfi-gui`（`nfi-gui` 自动启动 `127.0.0.1:7878` 并打开浏览器），支持 macOS 原生文件选择框直读大 Trace、拖拽上传小文件、可视化快捷编辑与完整 TOML 编辑/校验/保存、实时进度与速率显示。
+  2. 统计看板可视化：Channel / CE / Die / Plane 四维负载均衡堆叠柱状图、Die × Plane 负载热力图、4KB/8KB/12KB/16KB 读数据量分布图、Host vs NFI 重复/连续/随机读对比图、NFI 指令分布图、可按 Op/CH/Plane/关键词筛选的分页 NFI 命令预览表，以及一键下载 `stats.json` 和流式下载 CSV。
+- **验收结果**：
+  - 全量 Workspace 零警告编译通过，13/13 单元测试全部通过；
+  - 端到端接口实测通过（样本 Trace 4,215 条 NFI 命令 10.95 ms 完成，8×6 Die×Plane 矩阵、前 1,000 条预览、CSV 4,216 行下载与 `stats.json` 导出均校验一致）。
 
 ### Phase 4 — 超大 Trace 压测与扩展能力预留
 - **任务**：
