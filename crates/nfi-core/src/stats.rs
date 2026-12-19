@@ -7,9 +7,12 @@ use crate::nfi::cmd_gen::{NfiCommand, NfiOpCategory, NfiOpType};
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct HostReadPatternStats {
+    /// Very first host read (no prior read to compare locality against)
+    pub first_touch_cmds: u64,
     pub repeat_cmds: u64,
     pub sequential_cmds: u64,
     pub random_cmds: u64,
+    pub first_touch_4k_units: u64,
     pub repeat_4k_units: u64,
     pub sequential_4k_units: u64,
     pub random_4k_units: u64,
@@ -17,14 +20,17 @@ pub struct HostReadPatternStats {
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct NfiReadPatternStats {
+    /// First read observed on a given (ch, ce, die, plane) — separated from genuine random jumps
+    pub first_touch_cmds: u64,
     /// Same (ch, ce, die, plane) consecutively reading the exact same (block, gppa_page)
     pub repeat_same_page_cmds: u64,
     /// Globally adjacent two NFI read commands hitting the exact same (ch, ce, die, plane, block, gppa_page)
     pub global_consecutive_same_page_cmds: u64,
     /// Same (ch, ce, die, plane) consecutively reading (block, prev_page + 1)
     pub sequential_next_page_cmds: u64,
-    /// Same (ch, ce, die, plane) jumping to another page/block (or first read on this plane)
+    /// Same (ch, ce, die, plane) jumping to another page/block after a prior read on that plane
     pub random_cmds: u64,
+    pub first_touch_4k_units: u64,
     pub repeat_4k_units: u64,
     pub sequential_4k_units: u64,
     pub random_4k_units: u64,
@@ -50,10 +56,15 @@ pub struct HostStats {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct FtlStats {
     pub wb_read_hit_4k_units: u64,
+    pub wb_write_overwrite_4k_units: u64,
+    pub dropped_wb_4k_units: u64,
     pub warm_read_4k_units: u64,
     pub cold_read_4k_units: u64,
     pub skipped_cold_read_4k_units: u64,
+    pub physical_prog_4k_units: u64,
     pub dummy_pad_4k_units: u64,
+    /// Write amplification = physical_prog_4k_units / host_write_4k_units (0.0 if no writes)
+    pub write_amplification: f64,
     pub pu_flushed_count: u64,
     pub superblocks_opened: u32,
     pub final_superblock: u32,
@@ -94,6 +105,8 @@ impl TargetLoad {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct NfiStats {
     pub total_cmds: u64,
+    /// Bus data-out transfer phases (`05E0`), excluded from per-channel/CE/Die/Plane array ops
+    pub bus_data_out_cmds: u64,
     pub op_counts: BTreeMap<String, u64>,
     /// Backend NAND read size distribution by KB (e.g. 4, 8, 12, 16 KB -> command count)
     pub read_size_dist_kb: BTreeMap<u32, u64>,
@@ -224,8 +237,8 @@ impl SimStats {
                 self.host.read_pattern.random_4k_units += glpa_count;
             }
         } else {
-            self.host.read_pattern.random_cmds += 1;
-            self.host.read_pattern.random_4k_units += glpa_count;
+            self.host.read_pattern.first_touch_cmds += 1;
+            self.host.read_pattern.first_touch_4k_units += glpa_count;
         }
 
         self.last_host_read = Some(LastHostRead {
@@ -250,9 +263,10 @@ impl SimStats {
         self.nfi.total_cmds += 1;
         self.op_counts_arr[cmd.op_type.as_index()] += 1;
 
-        // ReadDataOut (05E0) is a bus transfer phase following an array read; do not double-count
-        // read ops, read data units, read size distribution, or read locality pattern.
+        // ReadDataOut (05E0) is a bus transfer phase following an array read; track separately
+        // so read ops, read data units, read size distribution, and locality are not double-counted.
         if cmd.op_type == NfiOpType::ReadDataOut {
+            self.nfi.bus_data_out_cmds += 1;
             return;
         }
 
@@ -293,6 +307,10 @@ impl SimStats {
             let units = sectors as u64;
             if let Some(slot) = self.last_nfi_read_per_plane.get_mut(plane_global_idx) {
                 match *slot {
+                    None => {
+                        self.nfi.read_pattern.first_touch_cmds += 1;
+                        self.nfi.read_pattern.first_touch_4k_units += units;
+                    }
                     Some((prev_blk, prev_page))
                         if prev_blk == cmd.block && prev_page == cmd.gppa_page =>
                     {
@@ -306,7 +324,7 @@ impl SimStats {
                         self.nfi.read_pattern.sequential_next_page_cmds += 1;
                         self.nfi.read_pattern.sequential_4k_units += units;
                     }
-                    _ => {
+                    Some(_) => {
                         self.nfi.read_pattern.random_cmds += 1;
                         self.nfi.read_pattern.random_4k_units += units;
                     }
@@ -401,6 +419,12 @@ impl SimStats {
             compute_skew_pct(self.ch_loads.iter().map(|v| v.total_ops));
         self.nfi.ce_skew_pct = compute_skew_pct(self.ce_loads.iter().map(|v| v.total_ops));
         self.nfi.die_skew_pct = compute_skew_pct(self.die_loads.iter().map(|v| v.total_ops));
+
+        self.ftl.write_amplification = if self.host.write_4k_units > 0 {
+            self.ftl.physical_prog_4k_units as f64 / self.host.write_4k_units as f64
+        } else {
+            0.0
+        };
     }
 
     pub fn to_json_pretty(&self) -> std::result::Result<String, serde_json::Error> {
@@ -425,19 +449,24 @@ impl SimStats {
             self.host.malformed_io_cmds,
         ));
         out.push_str(&format!(
-            "FTL Summary : wb_read_hit_4k={}, warm_read_4k={}, cold_read_4k={}, skipped_cold_4k={}, pu_flushed={}, dummy_pad_4k={}, superblocks_opened={}, L2P_chunks={}\n",
+            "FTL Summary : wb_read_hit_4k={}, wb_overwrite_4k={}, dropped_wb_4k={}, warm_read_4k={}, cold_read_4k={}, skipped_cold_4k={}, pu_flushed={}, phys_prog_4k={}, dummy_pad_4k={}, WA={:.3}, superblocks_opened={}, L2P_chunks={}\n",
             self.ftl.wb_read_hit_4k_units,
+            self.ftl.wb_write_overwrite_4k_units,
+            self.ftl.dropped_wb_4k_units,
             self.ftl.warm_read_4k_units,
             self.ftl.cold_read_4k_units,
             self.ftl.skipped_cold_read_4k_units,
             self.ftl.pu_flushed_count,
+            self.ftl.physical_prog_4k_units,
             self.ftl.dummy_pad_4k_units,
+            self.ftl.write_amplification,
             self.ftl.superblocks_opened,
             self.ftl.l2p_allocated_chunks,
         ));
         out.push_str(&format!(
-            "NFI Summary : total_cmds={}, mp_read_groups={}, mp_prog_groups={}, mp_erase_groups={}, ch_skew={:.2}%, ce_skew={:.2}%, die_skew={:.2}%\n",
+            "NFI Summary : total_cmds={} (bus_data_out={}), mp_read_groups={}, mp_prog_groups={}, mp_erase_groups={}, ch_skew={:.2}%, ce_skew={:.2}%, die_skew={:.2}%\n",
             self.nfi.total_cmds,
+            self.nfi.bus_data_out_cmds,
             self.nfi.multiplane_read_groups,
             self.nfi.multiplane_prog_groups,
             self.nfi.multiplane_erase_groups,
@@ -460,19 +489,24 @@ impl SimStats {
             out.push_str(&format!("  - {:>2}KB : {:<8} ({:.2}%)\n", kb, cnt, pct));
         }
         let hp = &self.host.read_pattern;
-        let h_tot = hp.repeat_cmds + hp.sequential_cmds + hp.random_cmds;
+        let h_tot = hp.first_touch_cmds + hp.repeat_cmds + hp.sequential_cmds + hp.random_cmds;
         let h_pct = |v: u64| if h_tot > 0 { v as f64 / h_tot as f64 * 100.0 } else { 0.0 };
         out.push_str(&format!(
-            "Host Read Pattern : repeat={} ({:.2}%, {}x4KB), sequential={} ({:.2}%, {}x4KB), random={} ({:.2}%, {}x4KB)\n",
+            "Host Read Pattern : first_touch={} ({:.2}%), repeat={} ({:.2}%, {}x4KB), sequential={} ({:.2}%, {}x4KB), random={} ({:.2}%, {}x4KB)\n",
+            hp.first_touch_cmds, h_pct(hp.first_touch_cmds),
             hp.repeat_cmds, h_pct(hp.repeat_cmds), hp.repeat_4k_units,
             hp.sequential_cmds, h_pct(hp.sequential_cmds), hp.sequential_4k_units,
             hp.random_cmds, h_pct(hp.random_cmds), hp.random_4k_units,
         ));
         let np = &self.nfi.read_pattern;
-        let n_tot = np.repeat_same_page_cmds + np.sequential_next_page_cmds + np.random_cmds;
+        let n_tot = np.first_touch_cmds
+            + np.repeat_same_page_cmds
+            + np.sequential_next_page_cmds
+            + np.random_cmds;
         let n_pct = |v: u64| if n_tot > 0 { v as f64 / n_tot as f64 * 100.0 } else { 0.0 };
         out.push_str(&format!(
-            "NFI Read Pattern  : repeat_same_page={} ({:.2}%, global_consec={}, {}x4KB), sequential_next_page={} ({:.2}%, {}x4KB), random={} ({:.2}%, {}x4KB)\n",
+            "NFI Read Pattern  : first_touch={} ({:.2}%), repeat_same_page={} ({:.2}%, global_consec={}, {}x4KB), sequential_next_page={} ({:.2}%, {}x4KB), random={} ({:.2}%, {}x4KB)\n",
+            np.first_touch_cmds, n_pct(np.first_touch_cmds),
             np.repeat_same_page_cmds, n_pct(np.repeat_same_page_cmds), np.global_consecutive_same_page_cmds, np.repeat_4k_units,
             np.sequential_next_page_cmds, n_pct(np.sequential_next_page_cmds), np.sequential_4k_units,
             np.random_cmds, n_pct(np.random_cmds), np.random_4k_units,

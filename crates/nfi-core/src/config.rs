@@ -289,7 +289,7 @@ impl SimConfig {
                     rule.blk_type_id, rule_name
                 )));
             }
-            validate_page2wl_rule(rule_name, rule)?;
+            validate_page2wl_rule(rule_name, rule, n.wls_per_block)?;
         }
 
         // Validate required NAND opcode templates are non-empty
@@ -354,7 +354,11 @@ impl SimConfig {
     }
 }
 
-pub fn validate_page2wl_rule(name: &str, rule: &Page2WlRuleConfig) -> Result<()> {
+pub fn validate_page2wl_rule(
+    name: &str,
+    rule: &Page2WlRuleConfig,
+    wls_per_block: u32,
+) -> Result<()> {
     let n = rule.page2wl_seg.len();
     if n == 0 || n > MAX_PAGE2WL_SEGMENTS {
         return Err(CoreError::Config(format!(
@@ -375,6 +379,12 @@ pub fn validate_page2wl_rule(name: &str, rule: &Page2WlRuleConfig) -> Result<()>
         if wt > 3 {
             return Err(CoreError::Config(format!(
                 "page2wl_rules.{name}: invalid wl_type {wt} at seg {i} (expected 0=SLC..3=QLC)"
+            )));
+        }
+        if rule.wltype_seg[i] >= wls_per_block {
+            return Err(CoreError::Config(format!(
+                "page2wl_rules.{name}: wltype_seg[{i}] ({}) must be < wls_per_block ({wls_per_block})",
+                rule.wltype_seg[i]
             )));
         }
     }
@@ -413,6 +423,11 @@ pub fn parse_u8_hex_or_dec(s: &str) -> Option<u8> {
         .or_else(|| trimmed.strip_prefix("0X"))
     {
         u8::from_str_radix(hex, 16).ok()
+    } else if let Some(hex) = trimmed
+        .strip_suffix('h')
+        .or_else(|| trimmed.strip_suffix('H'))
+    {
+        u8::from_str_radix(hex.trim(), 16).ok()
     } else {
         trimmed.parse::<u8>().ok()
     }

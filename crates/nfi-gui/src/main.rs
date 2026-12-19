@@ -58,6 +58,9 @@ struct JobState {
     phase: JobPhase,
     host_events: u64,
     nfi_cmds: u64,
+    bytes_read: u64,
+    total_bytes: Option<u64>,
+    progress_pct: Option<f64>,
     elapsed_ms: f64,
     mode: String,
     input_label: String,
@@ -75,6 +78,9 @@ impl Default for JobState {
             phase: JobPhase::Idle,
             host_events: 0,
             nfi_cmds: 0,
+            bytes_read: 0,
+            total_bytes: None,
+            progress_pct: None,
             elapsed_ms: 0.0,
             mode: "csv".into(),
             input_label: String::new(),
@@ -535,6 +541,9 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
             phase: JobPhase::Running,
             host_events: 0,
             nfi_cmds: 0,
+            bytes_read: 0,
+            total_bytes: None,
+            progress_pct: Some(0.0),
             elapsed_ms: 0.0,
             mode: req.mode.clone(),
             input_label,
@@ -572,6 +581,10 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
             Ok((stats, preview)) => {
                 guard.host_events = stats.host.total_events;
                 guard.nfi_cmds = stats.nfi.total_cmds;
+                if let Some(tot) = guard.total_bytes {
+                    guard.bytes_read = tot;
+                    guard.progress_pct = Some(100.0);
+                }
                 guard.stats = Some(stats);
                 guard.preview_cmds = preview;
                 guard.phase = JobPhase::Done;
@@ -598,20 +611,37 @@ fn execute_job(
     job_id: u64,
     start: Instant,
 ) -> Result<(SimStats, Vec<NfiCommand>)> {
-    let reader: Box<dyn Read> = if let Some(path) = trace_path {
+    let (reader, total_bytes): (Box<dyn Read>, Option<u64>) = if let Some(path) = trace_path {
         let f = File::open(&path)?;
-        Box::new(BufReader::with_capacity(256 * 1024, f))
+        let len = f.metadata().ok().map(|m| m.len());
+        (Box::new(BufReader::with_capacity(256 * 1024, f)), len)
     } else if let Some(text) = inline_data {
-        Box::new(Cursor::new(text.into_bytes()))
+        let len = text.len() as u64;
+        (Box::new(Cursor::new(text.into_bytes())), Some(len))
     } else {
         anyhow::bail!("no input trace provided");
     };
+
+    if let Ok(mut guard) = state.job.lock() {
+        if guard.job_id == job_id {
+            guard.total_bytes = total_bytes;
+        }
+    }
 
     let update_progress = |snap: nfi_core::ProgressSnapshot| {
         if let Ok(mut guard) = state.job.lock() {
             if guard.job_id == job_id {
                 guard.host_events = snap.host_events;
                 guard.nfi_cmds = snap.nfi_cmds;
+                guard.bytes_read = snap.bytes_read;
+                guard.total_bytes = snap.total_bytes;
+                guard.progress_pct = snap.total_bytes.map(|tot| {
+                    if tot > 0 {
+                        ((snap.bytes_read as f64 / tot as f64) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        100.0
+                    }
+                });
                 guard.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             }
         }
@@ -620,12 +650,14 @@ fn execute_job(
     let (stats, preview) = if let Some(csv_path) = output_csv_path {
         let csv_exp = CsvExporter::create(csv_path)?;
         let mut tee = PreviewTeeExporter::new(csv_exp, preview_limit);
-        let stats = run_pipeline_with_progress(cfg, reader, &mut tee, update_progress)?;
+        let stats =
+            run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
         let (_, preview) = tee.into_inner();
         (stats, preview)
     } else {
         let mut tee = PreviewTeeExporter::new(NullExporter, preview_limit);
-        let stats = run_pipeline_with_progress(cfg, reader, &mut tee, update_progress)?;
+        let stats =
+            run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
         let (_, preview) = tee.into_inner();
         (stats, preview)
     };

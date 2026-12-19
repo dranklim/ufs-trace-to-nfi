@@ -212,6 +212,20 @@
   .status-ok { border-color: rgba(16, 185, 129, 0.5); color: #6ee7b7; }
   .status-err { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
   .status-run { border-color: rgba(59, 130, 246, 0.6); color: #93c5fd; }
+  .progress-wrap {
+    height: 6px;
+    background: #0d1426;
+    border: 1px solid #1e2c4a;
+    border-radius: 999px;
+    overflow: hidden;
+    margin-top: 6px;
+  }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #3b82f6, #06b6d4);
+    transition: width 0.15s linear;
+  }
 
   .kpi-grid {
     display: grid;
@@ -430,8 +444,16 @@
           <button class="btn auto" onclick="pickFile('output_csv')">另存为</button>
         </div>
       </div>
+      <div style="margin-bottom:8px;">
+        <label>输出 stats.json 路径（可选，留空仅在浏览器导出）</label>
+        <div class="row">
+          <input type="text" id="statsJsonPath" placeholder="留空则不额外落盘" />
+          <button class="btn auto" onclick="pickFile('output_stats')">另存为</button>
+        </div>
+      </div>
       <button class="btn btn-primary btn-run" id="btnRun" onclick="runSimulation()">开始转换与分析</button>
       <div id="runStatus" class="status-bar" style="margin-top:8px;">就绪：选择 Trace 与 Profile 后点击运行</div>
+      <div class="progress-wrap" id="progressWrap" style="display:none;"><div class="progress-fill" id="progressFill"></div></div>
     </div>
 
     <!-- 3. Profile Editor -->
@@ -529,6 +551,7 @@
             <span class="hint">Host 逻辑视角 vs NFI Per-Plane 物理视角</span>
           </div>
           <div class="legend">
+            <span><i class="dot" style="background:#475569"></i>首读 (First-Touch)</span>
             <span><i class="dot seg-repeat"></i>重复读 (Repeat)</span>
             <span><i class="dot seg-seq"></i>连续读 (Sequential)</span>
             <span><i class="dot seg-rand"></i>随机读 (Random)</span>
@@ -745,6 +768,8 @@ async function pickFile(kind) {
       document.getElementById('tracePath').value = data.path;
     } else if (kind === 'output_csv') {
       document.getElementById('outputCsvPath').value = data.path;
+    } else if (kind === 'output_stats') {
+      document.getElementById('statsJsonPath').value = data.path;
     }
   }
 }
@@ -809,8 +834,12 @@ async function runSimulation() {
     trace_filename: STATE.uploadedName,
     mode: document.getElementById('runMode').value,
     output_csv_path: document.getElementById('outputCsvPath').value || null,
+    stats_json_path: document.getElementById('statsJsonPath').value || null,
     preview_limit: Number(document.getElementById('previewLimit').value),
   };
+
+  document.getElementById('progressWrap').style.display = 'block';
+  document.getElementById('progressFill').style.width = '2%';
 
   try {
     const res = await fetch('/api/run', {
@@ -833,28 +862,51 @@ async function runSimulation() {
 
 function startPolling() {
   if (STATE.pollTimer) clearInterval(STATE.pollTimer);
+  let failCount = 0;
   STATE.pollTimer = setInterval(async () => {
-    const st = await (await fetch('/api/status')).json();
-    if (st.phase === 'running') {
-      const rate = st.elapsed_ms > 0 ? Math.round((st.host_events / st.elapsed_ms) * 1000) : 0;
-      setStatus(
-        `运行中... Host ${st.host_events.toLocaleString()} 行 → NFI ${st.nfi_cmds.toLocaleString()} 条 (${(st.elapsed_ms/1000).toFixed(2)}s, ${rate.toLocaleString()} 行/s)`,
-        'run'
-      );
-    } else {
-      clearInterval(STATE.pollTimer);
-      STATE.pollTimer = null;
-      document.getElementById('btnRun').disabled = false;
-      if (st.phase === 'done') {
-        STATE.lastJob = st;
+    try {
+      const resp = await fetch('/api/status');
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const st = await resp.json();
+      failCount = 0;
+      const pct = typeof st.progress_pct === 'number' ? st.progress_pct : null;
+      if (pct !== null) {
+        document.getElementById('progressWrap').style.display = 'block';
+        document.getElementById('progressFill').style.width = `${pct.toFixed(1)}%`;
+      }
+      if (st.phase === 'running') {
         const rate = st.elapsed_ms > 0 ? Math.round((st.host_events / st.elapsed_ms) * 1000) : 0;
+        const pctLabel = pct !== null ? ` [${pct.toFixed(1)}%]` : '';
         setStatus(
-          `✓ 完成 (${st.elapsed_ms.toFixed(1)} ms, ${rate.toLocaleString()} 行/s) · NFI ${st.nfi_cmds.toLocaleString()} 条`,
-          'ok'
+          `运行中${pctLabel}... Host ${st.host_events.toLocaleString()} 行 → NFI ${st.nfi_cmds.toLocaleString()} 条 (${(st.elapsed_ms/1000).toFixed(2)}s, ${rate.toLocaleString()} 行/s)`,
+          'run'
         );
-        renderDashboard(st);
-      } else if (st.phase === 'error') {
-        setStatus(`✗ 失败: ${st.error_message}`, 'err');
+      } else {
+        clearInterval(STATE.pollTimer);
+        STATE.pollTimer = null;
+        document.getElementById('btnRun').disabled = false;
+        if (st.phase === 'done') {
+          STATE.lastJob = st;
+          document.getElementById('progressFill').style.width = '100%';
+          const rate = st.elapsed_ms > 0 ? Math.round((st.host_events / st.elapsed_ms) * 1000) : 0;
+          setStatus(
+            `✓ 完成 (${st.elapsed_ms.toFixed(1)} ms, ${rate.toLocaleString()} 行/s) · NFI ${st.nfi_cmds.toLocaleString()} 条`,
+            'ok'
+          );
+          renderDashboard(st);
+        } else if (st.phase === 'error') {
+          document.getElementById('progressWrap').style.display = 'none';
+          setStatus(`✗ 失败: ${st.error_message}`, 'err');
+        }
+      }
+    } catch (err) {
+      failCount += 1;
+      if (failCount >= 3) {
+        clearInterval(STATE.pollTimer);
+        STATE.pollTimer = null;
+        document.getElementById('btnRun').disabled = false;
+        document.getElementById('progressWrap').style.display = 'none';
+        setStatus(`✗ 与本地服务断开连接: ${err.message || err}（请重启 nfi-gui 后重试）`, 'err');
       }
     }
   }, 150);
@@ -872,6 +924,8 @@ function renderDashboard(job) {
   // KPI cards
   const rate = job.elapsed_ms > 0 ? Math.round((s.host.total_events / job.elapsed_ms) * 1000) : 0;
   const skewColor = s.nfi.die_skew_pct <= 5 ? '#10b981' : (s.nfi.die_skew_pct <= 15 ? '#f59e0b' : '#ef4444');
+  const busNote = s.nfi.bus_data_out_cmds > 0 ? ` · 05E0:${s.nfi.bus_data_out_cmds.toLocaleString()}` : '';
+  const dropNote = s.ftl.dropped_wb_4k_units > 0 ? ` · 未刷丢弃:${s.ftl.dropped_wb_4k_units}x4K` : '';
   const kpis = [
     {
       label: 'Host 总事件',
@@ -881,7 +935,7 @@ function renderDashboard(job) {
     {
       label: 'NFI 物理命令总数',
       val: s.nfi.total_cmds.toLocaleString(),
-      sub: `${job.elapsed_ms.toFixed(1)} ms · ${rate.toLocaleString()} 行/s`,
+      sub: `${job.elapsed_ms.toFixed(1)} ms · ${rate.toLocaleString()} 行/s${busNote}`,
     },
     {
       label: '负载偏斜度 (Skew)',
@@ -889,14 +943,14 @@ function renderDashboard(job) {
       sub: `CH ${s.nfi.channel_skew_pct.toFixed(2)}% · CE ${s.nfi.ce_skew_pct.toFixed(2)}% · Die ${s.nfi.die_skew_pct.toFixed(2)}%`,
     },
     {
-      label: 'FTL 写 PU & 开块',
-      val: `${s.ftl.pu_flushed_count.toLocaleString()} PU`,
-      sub: `SB:${s.ftl.superblocks_opened} · Dummy:${s.ftl.dummy_pad_4k_units}x4K · L2P:${s.ftl.l2p_allocated_chunks}块`,
+      label: 'FTL 写 PU & 写放大',
+      val: `${s.ftl.pu_flushed_count.toLocaleString()} PU <span style="font-size:13px;color:var(--muted)">WA ${s.ftl.write_amplification.toFixed(2)}x</span>`,
+      sub: `SB:${s.ftl.superblocks_opened} · Dummy:${s.ftl.dummy_pad_4k_units}x4K · 覆写:${s.ftl.wb_write_overwrite_4k_units}x4K${dropNote}`,
     },
     {
       label: '读缓存 & 冷读 (4KB)',
       val: `${s.ftl.warm_read_4k_units.toLocaleString()}`,
-      sub: `WB命中:${s.ftl.wb_read_hit_4k_units} · 冷读:${s.ftl.cold_read_4k_units.toLocaleString()}`,
+      sub: `WB命中:${s.ftl.wb_read_hit_4k_units} · 冷读:${s.ftl.cold_read_4k_units.toLocaleString()} · L2P:${s.ftl.l2p_allocated_chunks}块`,
     },
     {
       label: '同 Plane 重复读',
@@ -984,22 +1038,24 @@ function renderHeatmap(s) {
 function renderReadPattern(s) {
   const hp = s.host.read_pattern;
   const np = s.nfi.read_pattern;
-  const hTot = Math.max(1, hp.repeat_cmds + hp.sequential_cmds + hp.random_cmds);
-  const nTot = Math.max(1, np.repeat_same_page_cmds + np.sequential_next_page_cmds + np.random_cmds);
+  const hTot = Math.max(1, hp.first_touch_cmds + hp.repeat_cmds + hp.sequential_cmds + hp.random_cmds);
+  const nTot = Math.max(1, np.first_touch_cmds + np.repeat_same_page_cmds + np.sequential_next_page_cmds + np.random_cmds);
   const pct = (v, t) => ((v / t) * 100).toFixed(2);
 
-  const renderGroup = (title, rep, seq, rnd, tot, extra) => `
+  const renderGroup = (title, ft, rep, seq, rnd, tot, extra) => `
     <div style="margin-bottom:14px;">
       <div style="display:flex;justify-content:space-between;margin-bottom:5px;font-size:12px;">
-        <strong>${title}</strong>
-        <span style="color:var(--muted);font-family:var(--mono)">${extra}</span>
+        <strong>${escapeHtml(title)}</strong>
+        <span style="color:var(--muted);font-family:var(--mono)">${escapeHtml(extra)}</span>
       </div>
       <div class="bar-track" style="height:22px;margin-bottom:6px;">
+        <div class="bar-seg" style="width:${pct(ft, tot)}%;background:#475569" title="First-Touch: ${ft}"></div>
         <div class="bar-seg seg-repeat" style="width:${pct(rep, tot)}%" title="Repeat: ${rep}"></div>
         <div class="bar-seg seg-seq" style="width:${pct(seq, tot)}%" title="Sequential: ${seq}"></div>
         <div class="bar-seg seg-rand" style="width:${pct(rnd, tot)}%" title="Random: ${rnd}"></div>
       </div>
-      <div class="grid-3" style="font-family:var(--mono);font-size:11px;color:var(--muted);">
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;font-family:var(--mono);font-size:11px;color:var(--muted);">
+        <div>首读: <b style="color:#cbd5e1">${ft.toLocaleString()}</b> (${pct(ft, tot)}%)</div>
         <div>重复: <b style="color:#fcd34d">${rep.toLocaleString()}</b> (${pct(rep, tot)}%)</div>
         <div>连续: <b style="color:#6ee7b7">${seq.toLocaleString()}</b> (${pct(seq, tot)}%)</div>
         <div>随机: <b style="color:#c4b5fd">${rnd.toLocaleString()}</b> (${pct(rnd, tot)}%)</div>
@@ -1010,12 +1066,12 @@ function renderReadPattern(s) {
   document.getElementById('readPatternBox').innerHTML =
     renderGroup(
       'Host 逻辑读命令流',
-      hp.repeat_cmds, hp.sequential_cmds, hp.random_cmds, hTot,
-      `总计 ${(hp.repeat_cmds+hp.sequential_cmds+hp.random_cmds).toLocaleString()} 条`
+      hp.first_touch_cmds, hp.repeat_cmds, hp.sequential_cmds, hp.random_cmds, hTot,
+      `总计 ${(hp.first_touch_cmds+hp.repeat_cmds+hp.sequential_cmds+hp.random_cmds).toLocaleString()} 条`
     ) +
     renderGroup(
       'NFI 物理读（Per-Plane）',
-      np.repeat_same_page_cmds, np.sequential_next_page_cmds, np.random_cmds, nTot,
+      np.first_touch_cmds, np.repeat_same_page_cmds, np.sequential_next_page_cmds, np.random_cmds, nTot,
       `全局相邻同页重复: ${np.global_consecutive_same_page_cmds.toLocaleString()}`
     );
 }
@@ -1116,8 +1172,8 @@ function renderCmdTable() {
     <tr>
       <td>${c.seq_id}</td>
       <td>${c.host_line}${c.host_tag != null ? ` <span style="color:var(--muted)">#${c.host_tag}</span>` : ''}</td>
-      <td><span class="badge ${badgeCls(c.op_type)}">${c.op_type}</span></td>
-      <td><span class="badge b-cmd">${c.nand_cmd}</span></td>
+      <td><span class="badge ${badgeCls(c.op_type)}">${escapeHtml(c.op_type)}</span></td>
+      <td><span class="badge b-cmd">${escapeHtml(c.nand_cmd)}</span></td>
       <td>${c.mp_group_id}</td>
       <td>${c.ch}/${c.ce}/${c.die}/${c.plane}</td>
       <td>${c.block}</td>
@@ -1139,6 +1195,14 @@ function renderCmdTable() {
 
 function downloadStats() { window.location.href = '/api/download/stats'; }
 function downloadCsv() { window.location.href = '/api/download/csv'; }
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 function fmtBytes(b) {
   if (b < 1024) return `${b} B`;
   if (b < 1024 * 1024) return `${(b/1024).toFixed(1)} KB`;

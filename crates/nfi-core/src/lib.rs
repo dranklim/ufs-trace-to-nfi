@@ -7,8 +7,10 @@ pub mod nfi;
 pub mod parser;
 pub mod stats;
 
+use std::cell::Cell;
 use std::io::Read;
 use std::path::Path;
+use std::rc::Rc;
 
 use config::SimConfig;
 use error::Result;
@@ -24,6 +26,22 @@ use stats::SimStats;
 pub struct ProgressSnapshot {
     pub host_events: u64,
     pub nfi_cmds: u64,
+    pub bytes_read: u64,
+    pub total_bytes: Option<u64>,
+}
+
+struct CountingReader<R: Read> {
+    inner: R,
+    bytes: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes.set(self.bytes.get() + n as u64);
+        Ok(n)
+    }
 }
 
 /// Run full streaming Host -> FE -> FTL -> NFI pipeline from a reader into any `NfiExporter`.
@@ -32,19 +50,26 @@ pub fn run_pipeline<R: Read, E: NfiExporter>(
     reader: R,
     exporter: &mut E,
 ) -> Result<SimStats> {
-    run_pipeline_with_progress(cfg, reader, exporter, |_| {})
+    run_pipeline_with_progress(cfg, reader, None, exporter, |_| {})
 }
 
 /// Run full streaming pipeline while invoking `on_progress` every `PROGRESS_INTERVAL` host events.
 pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnapshot)>(
     cfg: &SimConfig,
     reader: R,
+    total_bytes: Option<u64>,
     exporter: &mut E,
     mut on_progress: F,
 ) -> Result<SimStats> {
     const PROGRESS_INTERVAL: u64 = 10_000;
 
-    let mut parser = TraceParser::from_reader_with_config(reader, cfg)?;
+    let bytes_counter = Rc::new(Cell::new(0u64));
+    let counting = CountingReader {
+        inner: reader,
+        bytes: Rc::clone(&bytes_counter),
+    };
+
+    let mut parser = TraceParser::from_reader_with_config(counting, cfg)?;
     let fe = Frontend::new(cfg);
     let mut ftl = FtlEngine::new(cfg.clone())?;
     let mut stats = SimStats::new(cfg);
@@ -71,6 +96,8 @@ pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnap
             on_progress(ProgressSnapshot {
                 host_events: stats.host.total_events,
                 nfi_cmds: stats.nfi.total_cmds,
+                bytes_read: bytes_counter.get(),
+                total_bytes,
             });
         }
     }
@@ -81,6 +108,8 @@ pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnap
     on_progress(ProgressSnapshot {
         host_events: stats.host.total_events,
         nfi_cmds: stats.nfi.total_cmds,
+        bytes_read: total_bytes.unwrap_or_else(|| bytes_counter.get()),
+        total_bytes,
     });
     Ok(stats)
 }
@@ -133,7 +162,7 @@ mod tests {
             wltype_seg: vec![0, 8, 1032, 1034],
             wltype_list: vec![0, 2, 3, 1],
         };
-        validate_page2wl_rule("hybrid", &rule).expect("hybrid rule should be valid");
+        validate_page2wl_rule("hybrid", &rule, 2048).expect("hybrid rule should be valid");
         let tbl = Page2WlTable::from_config(&rule).unwrap();
 
         let p0 = tbl.resolve(0);
@@ -169,7 +198,16 @@ mod tests {
             wltype_seg: vec![0, 9], // should be 8
             wltype_list: vec![0, 2],
         };
-        assert!(validate_page2wl_rule("bad", &bad_rule).is_err());
+        assert!(validate_page2wl_rule("bad", &bad_rule, 1024).is_err());
+
+        // Segment WL index >= wls_per_block must be rejected
+        let oob_rule = Page2WlRuleConfig {
+            blk_type_id: 3,
+            page2wl_seg: vec![0, 3000],
+            wltype_seg: vec![0, 1000],
+            wltype_list: vec![2, 0],
+        };
+        assert!(validate_page2wl_rule("oob", &oob_rule, 1000).is_err());
     }
 
     #[test]
@@ -422,16 +460,18 @@ send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
         let mut exporter = VecExporter::default();
         let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
 
-        // Host: cmd1=random(first), cmd2=sequential(0+4==4), cmd3=repeat(4==4), cmd4=random(400!=8)
+        // Host: cmd1=first_touch, cmd2=sequential(0+4==4), cmd3=repeat(4==4), cmd4=random(400!=8)
+        assert_eq!(stats.host.read_pattern.first_touch_cmds, 1);
         assert_eq!(stats.host.read_pattern.sequential_cmds, 1);
         assert_eq!(stats.host.read_pattern.repeat_cmds, 1);
-        assert_eq!(stats.host.read_pattern.random_cmds, 2);
+        assert_eq!(stats.host.read_pattern.random_cmds, 1);
 
-        // NFI: page 0 (first->random), page 1 (0+1->seq), page 1 (1==1->repeat & global_consec), page 100 (random)
+        // NFI: page 0 (first_touch), page 1 (0+1->seq), page 1 (1==1->repeat & global_consec), page 100 (random)
+        assert_eq!(stats.nfi.read_pattern.first_touch_cmds, 1);
         assert_eq!(stats.nfi.read_pattern.sequential_next_page_cmds, 1);
         assert_eq!(stats.nfi.read_pattern.repeat_same_page_cmds, 1);
         assert_eq!(stats.nfi.read_pattern.global_consecutive_same_page_cmds, 1);
-        assert_eq!(stats.nfi.read_pattern.random_cmds, 2);
+        assert_eq!(stats.nfi.read_pattern.random_cmds, 1);
     }
 
     #[test]
@@ -494,9 +534,12 @@ send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
         // Emits 1 AIPR_READ + 1 READ_DATA_OUT = 2 total commands
         assert_eq!(exporter.commands.len(), 2);
         assert_eq!(stats.nfi.total_cmds, 2);
+        assert_eq!(stats.nfi.bus_data_out_cmds, 1);
         assert_eq!(stats.nfi.op_counts.get("AIPR_READ").copied(), Some(1));
         assert_eq!(stats.nfi.op_counts.get("READ_DATA_OUT").copied(), Some(1));
         // Read load & 4KB size distribution must count ONCE (not doubled by READ_DATA_OUT)
+        let total_ch_ops: u64 = stats.nfi.per_channel.values().map(|v| v.total_ops).sum();
+        assert_eq!(total_ch_ops + stats.nfi.bus_data_out_cmds, stats.nfi.total_cmds);
         let total_ch_reads: u64 = stats.nfi.per_channel.values().map(|v| v.read_ops).sum();
         let total_ce_reads: u64 = stats.nfi.per_ce.values().map(|v| v.read_ops).sum();
         assert_eq!(total_ch_reads, 1);
@@ -525,5 +568,89 @@ send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
             assert_eq!(cmd.page_offset, idx as u8);
         }
         assert_eq!(stats.nfi.read_pattern.sequential_next_page_cmds, 2);
+    }
+
+    #[test]
+    fn test_hybrid_cold_read_is_bijective_zero_aliasing() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        // Hybrid block: 1 CH, 1 CE, 1 Die, 2 Planes, 2 WLs/block:
+        // WL 0 = SLC (1 page/WL -> 2 pages/SB-WL)
+        // WL 1 = TLC (3 pages/WL -> 6 pages/SB-WL)
+        // Total unique 16KB pages per Superblock = 8
+        cfg.nand.channels = 1;
+        cfg.nand.ces_per_channel = 1;
+        cfg.nand.dies_per_ce = 1;
+        cfg.nand.planes_per_die = 2;
+        cfg.nand.wls_per_block = 2;
+        cfg.nand.blocks_per_plane = 4;
+        cfg.nand.page2wl_rules.insert(
+            "tlc_default".into(),
+            Page2WlRuleConfig {
+                blk_type_id: 0,
+                page2wl_seg: vec![0, 1],
+                wltype_seg: vec![0, 1],
+                wltype_list: vec![0, 2],
+            },
+        );
+
+        let translator = nfi::addr::PageTranslator::from_config(&cfg).unwrap();
+        let alloc = ftl::allocator::SuperblockAllocator::new(&cfg, translator);
+        let mut seen = std::collections::HashSet::new();
+        for p in 0..8u64 {
+            let gppa = alloc.deterministic_cold_gppa(p * 4);
+            let key = (gppa.ch(), gppa.ce(), gppa.die(), gppa.plane(), gppa.block(), gppa.page());
+            assert!(seen.insert(key), "aliasing detected for logical page {p} -> {key:?}");
+        }
+        assert_eq!(seen.len(), 8);
+    }
+
+    #[test]
+    fn test_giant_unmap_wb_overwrite_dropped_tail_and_tsv_hex_suffix() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.ftl.flush_pad_dummy = false;
+
+        // Tab-separated TXT with `2Ah`/`28h`/`42h` hex-suffix opcodes:
+        // 1. Write 16KB at LBA 10..13
+        // 2. Overwrite 8KB at LBA 10..11 in Write Buffer -> wb_write_overwrite_4k = 2
+        // 3. Giant 64GB UNMAP (16,777,216 * 4KB) starting at LBA 0 -> finishes instantly, clears WB + L2P
+        // 4. Write 4KB at LBA 500 -> stays unflushed at EOF because flush_pad_dummy = false -> dropped_wb_4k = 1
+        let tsv = "\
+send_line_index\ttag\tlun\topcode\tcommand\tLBA\tbyte_sizes\tchunksize_raw
+1\t1\t0x04\t2Ah\tWRITE (10)\t10\t16384\t4
+2\t2\t0x04\t2Ah\tWRITE (10)\t10\t8192\t2
+3\t3\t0x04\t42h\tUNMAP\t0\t68719476736\t16777216
+4\t4\t0x04\t2Ah\tWRITE (10)\t500\t4096\t1
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, tsv.as_bytes(), &mut exporter).unwrap();
+
+        assert_eq!(stats.host.write_cmds, 3);
+        assert_eq!(stats.host.unmap_cmds, 1);
+        assert_eq!(stats.ftl.wb_write_overwrite_4k_units, 2);
+        assert_eq!(stats.ftl.dropped_wb_4k_units, 1);
+        assert_eq!(stats.ftl.l2p_allocated_chunks, 0);
+    }
+
+    #[test]
+    fn test_write_amplification_and_progress_bytes() {
+        let cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        // Write 144KB (36 * 4KB) -> SYNC pads to 288KB (72 * 4KB) -> WA = 2.0
+        let trace = "\
+send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1,0x04,0x2a,WRITE (10),0,147456,36
+2,2,0x04,0x35,SYNCHRONIZE CACHE (10),0,-1,0
+";
+        let total = trace.len() as u64;
+        let mut last_snap = None;
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline_with_progress(&cfg, trace.as_bytes(), Some(total), &mut exporter, |s| {
+            last_snap = Some(s);
+        })
+        .unwrap();
+
+        assert!((stats.ftl.write_amplification - 2.0).abs() < 1e-6);
+        let snap = last_snap.unwrap();
+        assert_eq!(snap.bytes_read, total);
+        assert_eq!(snap.total_bytes, Some(total));
     }
 }

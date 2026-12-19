@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::SimConfig;
 use crate::parser::{HostEvent, HostIoCmd};
@@ -34,15 +34,19 @@ pub struct Frontend {
     mapping_unit_bytes: u64,
     default_lun_stride_glpa: u64,
     lun_offsets: HashMap<u8, u64>,
+    explicit_offsets: HashSet<u64>,
 }
 
 impl Frontend {
     pub fn new(cfg: &SimConfig) -> Self {
+        let lun_offsets = cfg.parsed_lun_offsets();
+        let explicit_offsets = lun_offsets.values().copied().collect();
         Self {
             host_sector_size_bytes: cfg.trace.host_sector_size_bytes,
             mapping_unit_bytes: cfg.nand.mapping_unit_kb as u64 * 1024,
             default_lun_stride_glpa: cfg.trace.default_lun_stride_glpa,
-            lun_offsets: cfg.parsed_lun_offsets(),
+            lun_offsets,
+            explicit_offsets,
         }
     }
 
@@ -97,11 +101,15 @@ impl Frontend {
         let end_unit = end_byte.div_ceil(self.mapping_unit_bytes);
         let count = end_unit.saturating_sub(start_unit).max(1);
 
-        let lun_base = self
-            .lun_offsets
-            .get(&cmd.lun)
-            .copied()
-            .unwrap_or_else(|| (cmd.lun as u64).saturating_mul(self.default_lun_stride_glpa));
+        let lun_base = self.lun_offsets.get(&cmd.lun).copied().unwrap_or_else(|| {
+            let candidate = (cmd.lun as u64).saturating_mul(self.default_lun_stride_glpa);
+            // Avoid colliding with an explicit offset configured for a different LUN
+            if self.explicit_offsets.contains(&candidate) {
+                (256u64 + cmd.lun as u64).saturating_mul(self.default_lun_stride_glpa)
+            } else {
+                candidate
+            }
+        });
         (lun_base.saturating_add(start_unit), count)
     }
 }

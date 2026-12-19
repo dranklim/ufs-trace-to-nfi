@@ -62,7 +62,7 @@ struct ColMap {
 }
 
 pub struct TraceParser<R: Read> {
-    reader: csv::Reader<R>,
+    reader: csv::Reader<std::io::Chain<std::io::Cursor<Vec<u8>>, R>>,
     cols: ColMap,
     record: csv::StringRecord,
     row_seq: u64,
@@ -92,15 +92,36 @@ impl<R: Read> TraceParser<R> {
     }
 
     pub fn from_reader_opts(
-        reader: R,
+        mut reader: R,
         host_sector_size_bytes: u64,
         skip_unmatched: bool,
     ) -> Result<Self> {
+        // Peek up to 4 KiB to auto-detect comma (CSV) vs tab (TSV/TXT) delimiter.
+        let mut first_line = Vec::with_capacity(512);
+        let mut byte = [0u8; 1];
+        while first_line.len() < 4096 {
+            let n = reader.read(&mut byte)?;
+            if n == 0 {
+                break;
+            }
+            first_line.push(byte[0]);
+            if byte[0] == b'\n' {
+                break;
+            }
+        }
+        let delimiter = if !first_line.contains(&b',') && first_line.contains(&b'\t') {
+            b'\t'
+        } else {
+            b','
+        };
+        let chained = std::io::Cursor::new(first_line).chain(reader);
+
         let mut csv_reader = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
             .has_headers(true)
             .flexible(true)
             .trim(csv::Trim::All)
-            .from_reader(reader);
+            .from_reader(chained);
 
         let headers = csv_reader.headers()?.clone();
         let mut map = HashMap::new();

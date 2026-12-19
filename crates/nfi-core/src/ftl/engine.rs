@@ -84,16 +84,36 @@ impl FtlEngine {
             } => {
                 stats.host.unmap_cmds += 1;
                 stats.host.unmap_4k_units += glpa_count;
-                for offset in 0..glpa_count {
-                    let glpa = glpa_start + offset;
-                    if let Some(idx) = self.wb_index.remove(&glpa) {
-                        self.write_buf[idx].valid = false;
+                let glpa_end = glpa_start.saturating_add(glpa_count);
+
+                // Fast chunk-aware unmap on L2P table
+                self.l2p.unmap_range(glpa_start, glpa_count);
+
+                // Invalidate matching entries in Write Buffer without looping huge discard ranges
+                if !self.wb_index.is_empty() {
+                    if glpa_count > (self.wb_index.len() as u64).saturating_mul(2) + 64 {
+                        let to_remove: Vec<(u64, usize)> = self
+                            .wb_index
+                            .iter()
+                            .filter(|&(&g, _)| g >= glpa_start && g < glpa_end)
+                            .map(|(&g, &idx)| (g, idx))
+                            .collect();
+                        for (g, idx) in to_remove {
+                            self.wb_index.remove(&g);
+                            self.write_buf[idx].valid = false;
+                        }
+                    } else {
+                        for offset in 0..glpa_count {
+                            let glpa = glpa_start + offset;
+                            if let Some(idx) = self.wb_index.remove(&glpa) {
+                                self.write_buf[idx].valid = false;
+                            }
+                        }
                     }
-                    self.l2p.unmap(glpa);
-                }
-                // Compact write_buf tombstones if excessive unmaps accumulate before flush
-                if self.write_buf.len() > self.wb_index.len() * 2 + 256 {
-                    self.compact_write_buf();
+                    // Compact write_buf tombstones if excessive unmaps accumulate before flush
+                    if self.write_buf.len() > self.wb_index.len() * 2 + 256 {
+                        self.compact_write_buf();
+                    }
                 }
             }
             FeRequest::SyncCache { line_index, tag } => {
@@ -111,21 +131,28 @@ impl FtlEngine {
         exporter: &mut E,
         stats: &mut SimStats,
     ) -> Result<()> {
-        if self.cfg.ftl.flush_pad_dummy && !self.wb_index.is_empty() {
-            let last_line = self
-                .write_buf
-                .iter()
-                .rev()
-                .find(|u| u.valid)
-                .map(|u| u.host_line)
-                .unwrap_or(0);
-            let last_tag = self
-                .write_buf
-                .iter()
-                .rev()
-                .find(|u| u.valid)
-                .and_then(|u| u.host_tag);
-            self.flush_write_buffer(last_line, last_tag, exporter, stats)?;
+        if !self.wb_index.is_empty() {
+            if self.cfg.ftl.flush_pad_dummy {
+                let last_line = self
+                    .write_buf
+                    .iter()
+                    .rev()
+                    .find(|u| u.valid)
+                    .map(|u| u.host_line)
+                    .unwrap_or(0);
+                let last_tag = self
+                    .write_buf
+                    .iter()
+                    .rev()
+                    .find(|u| u.valid)
+                    .and_then(|u| u.host_tag);
+                self.flush_write_buffer(last_line, last_tag, exporter, stats)?;
+            } else {
+                // Explicitly account for unflushed tail units so host vs backend write totals reconcile
+                stats.ftl.dropped_wb_4k_units += self.wb_index.len() as u64;
+                self.wb_index.clear();
+                self.write_buf.clear();
+            }
         }
         stats.ftl.superblocks_opened = self.allocator.superblocks_opened();
         stats.ftl.final_superblock = self.allocator.current_sb();
@@ -350,10 +377,11 @@ impl FtlEngine {
     ) -> Result<()> {
         for i in 0..glpa_count {
             let glpa = glpa_start + i;
-            // Overwrite inside the still-buffered Write Buffer: invalidate earlier slot in-place
+            // Overwrite inside the still-buffered Write Buffer: coalesce in-place and record stat
             if let Some(&prev_idx) = self.wb_index.get(&glpa) {
                 self.write_buf[prev_idx].host_line = line_index;
                 self.write_buf[prev_idx].host_tag = tag;
+                stats.ftl.wb_write_overwrite_4k_units += 1;
                 continue;
             }
             let idx = self.write_buf.len();
@@ -441,6 +469,7 @@ impl FtlEngine {
         let buffered: Vec<PendingWriteUnit> = raw_buf.into_iter().filter(|u| u.valid).collect();
         let real_count = buffered.len();
         let dummy_count = pu_units.saturating_sub(real_count);
+        stats.ftl.physical_prog_4k_units += pu_units as u64;
         stats.ftl.dummy_pad_4k_units += dummy_count as u64;
         stats.ftl.pu_flushed_count += 1;
 

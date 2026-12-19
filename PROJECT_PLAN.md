@@ -1,7 +1,7 @@
 # UFS Host-to-NFI 全链路 Trace 转换与仿真工具 — 完整项目规划书
 
 - **工作目录**：`/Users/yohanz/workspace/UFS/ufs-trace-to-nfi`
-- **当前状态**：Phase 1–3（核心引擎、流式优化压测、单二进制离线 Web 看板 GUI）已全部完成并提交；后续可按实际 Datasheet/大 Trace 推进 Phase 4 扩展与压测
+- **当前状态**：`v0.1.1` 基线已打磨验收并推送私有仓库（Phase 1–3 全部完成，审计漏洞清零）；后续按实际 Datasheet / 大 Trace 推进 Phase 4
 - **核心目标**：将 UFS 主机侧原始命令 Trace 经过 **FE → FTL → NFI** 全链路逻辑映射，生成后端实际物理地址与 NAND 操作指令序列，输出供 **RTL / 后端仿真器 / 硬件测试平台** 使用的激励文件，并同步提供 **Channel / CE / Die / Plane 负载均衡** 等统计分析与轻量可视化界面。
 
 ---
@@ -122,14 +122,14 @@ flowchart LR
 - **配置一致性校验**：加载 TOML 时自动校验每段页数 `(page2wl_seg[i+1] - page2wl_seg[i])` 能被 `wltype_list[i] + 1` 整除，且与 `wltype_seg[i+1]` 严格自洽。MVP 纯 TLC 场景下只需 1 段（`[0] / [0] / [2]`），未来若某颗粒存在混合 WL（如首尾 SLC + 中间 TLC/QLC），无需改代码，直接增配分段即可。
 
 #### 4.3.2 物理操作抽象与可配置指令模板
-- **物理操作抽象**：每个后端操作包含完整物理坐标 `(ch, ce, die, plane, block, gppa_page, wl_type, wl_idx, page_offset, col_4k_mask)`、操作类型（`MP_PROG_MID / MP_PROG_LAST / CACHE_PROG / SINGLE_PROG / MP_READ_MID / MP_READ_LAST / SINGLE_READ / MP_ERASE_MID / MP_ERASE_LAST`）及分组 ID（`mp_group_id`）。
-- **指令映射模板**：由外部 TOML 文件控制，默认内置 YMTC X4-9070 示例配置（精确数值、分段规则与指令前缀先留占位，后续按 Datasheet 替换）：
+- **物理操作抽象**：每个后端操作包含完整物理坐标 `(ch, ce, die, plane, block, gppa_page, wl_type, wl_idx, page_offset, col_4k_mask)`、操作类型（`MP_PROG_MID / MP_PROG_PAGE_END / MP_PROG_LAST / SINGLE_PROG / AIPR_READ / MP_READ_MID / MP_READ_LAST / SINGLE_READ / READ_DATA_OUT / MP_ERASE_MID / MP_ERASE_LAST / SINGLE_ERASE`）及分组 ID（`mp_group_id`）。
+- **指令映射模板**：由外部 TOML 文件控制，默认内置 YMTC X4-9070 示例配置（与 [ymtc_x4_9070.toml](profiles/ymtc_x4_9070.toml) 保持完全一致；精确数值、分段规则与指令前缀先留占位，后续按 Datasheet 替换）：
 
 ```toml
 # profiles/ymtc_x4_9070.toml (示例占位配置，后续按实际 Datasheet 补齐)
 [profile]
 name = "YMTC_X4_9070_TLC_Placeholder"
-description = "YMTC X4-9070 6-Plane 16KB TLC 默认占位模板"
+description = "YMTC X4-9070 6-Plane 16KB 3D TLC 默认占位模板（AIPR读 + 8011/801A/8010 One-shot MP写）"
 
 [trace]
 host_sector_size_bytes = 4096
@@ -149,10 +149,12 @@ blocks_per_plane = 1024   # [占位] 后续按 Datasheet 修改
 wls_per_block = 1024      # [占位] 后续按 Datasheet 修改
 page_size_kb = 16         # X4-9070 公开规格：16KB
 mapping_unit_kb = 4
+default_blk_type = "tlc_default"
 
-# 基于规则的 GPPA.PAGE -> (wl_type, wl_idx, page_offset) 分段表（按 blk_type 配置，最多 32 段）
+# 基于规则的 GPPA.PAGE -> (wl_type, wl_idx, page_offset) 分段表（唯一真相源，最多 32 段）
 # wl_type: 0=SLC, 1=MLC, 2=TLC, 3=QLC
 [nand.page2wl_rules.tlc_default]
+blk_type_id = 0
 page2wl_seg = [0]         # [占位] 混合 Block 可填多段起始 page，如 [0, 8, 3080]
 wltype_seg  = [0]         # [占位] 对应各段起始 wl，如 [0, 8, 1032]
 wltype_list = [2]         # [占位] 对应各段 wl_type，如 [0, 2, 0]
@@ -160,26 +162,29 @@ wltype_list = [2]         # [占位] 对应各段 wl_type，如 [0, 2, 0]
 [ftl]
 mode = "tlc_only"
 cold_read_policy = "deterministic_map"
+read_mode = "aipr"
 parallel_order = ["channel", "ce", "die"]  # 写满单 Die 288KB PU 后的切换顺序
 erase_on_new_block = true
 flush_pad_dummy = true
+emit_read_data_out = false
 
 [nfi.opcodes]
 # 前缀默认留空，后续若特定颗粒协议需要（如 01h/02h/03h 或 09h）直接填入即可
 tlc_program_prefix = { lower = "", middle = "", upper = "" }
 tlc_read_prefix    = { lower = "", middle = "", upper = "" }
 
-program_single          = "8010"
-program_multiplane_mid  = "8011"
-program_multiplane_last = "8010"
-program_cache_last      = "8015"
-read_single             = "0030"
-read_multiplane_mid     = "0032"
-read_multiplane_last    = "0030"
-read_data_out           = "05E0"
-erase_single            = "60D0"
-erase_multiplane_mid    = "60D1"
-erase_multiplane_last   = "60D0"
+program_single              = "8010"
+program_multiplane_mid      = "8011"
+program_multiplane_page_end = "801A"
+program_multiplane_last     = "8010"
+read_aipr                   = "0030"
+read_single                 = "0030"
+read_multiplane_mid         = "0032"
+read_multiplane_last        = "0030"
+read_data_out               = "05E0"
+erase_single                = "60D0"
+erase_multiplane_mid        = "60D1"
+erase_multiplane_last       = "60D0"
 ```
 
 ### 4.4 激励导出与统计分析
@@ -188,7 +193,7 @@ erase_multiplane_last   = "60D0"
 2. **分析统计指标（输出 `stats.json` + CLI 摘要 + GUI 图表）**：
    - **Host 侧统计**：总行数、各 SCSI 命令计数与数据量、过滤的 DME/Query 命令统计。
    - **负载均衡统计**：按 `Channel`、`CE`、`Die`、`Plane` 维度统计 Read / Program / Erase 次数与 4KB 数据量、占比及最大/最小负载偏斜度（Skew %）。
-   - **后端效率与读特征统计**：后端读数据量分布（`4KB / 8KB / 12KB / 16KB` 计数与占比）、重复读（同 Plane 连续同页读 + 全局相邻同页读 + Host 重复读）、连续读 vs 随机读分布（Host 逻辑视角 + NFI 物理 Per-Plane 视角）、Multi-plane 写组数、Dummy 填充占比、Write Buffer 读命中、冷读命中与回填次数、消耗的 Superblock / WL 进度。
+   - **后端效率与读特征统计**：后端读数据量分布（`4KB / 8KB / 12KB / 16KB` 计数与占比）、首读/重复读/连续读/随机读分布（Host 逻辑视角 + NFI 物理 Per-Plane 视角，单独分离 `first_touch` 避免冷启动虚高随机读）、`bus_data_out_cmds`（`05E0` 独立口径）、写放大（`WA = physical_prog_4k_units / host_write_4k_units`）、Write Buffer 读写命中/覆写/`dropped_wb_4k_units`、Dummy 填充占比、Multi-plane 写组数、消耗的 Superblock / WL 进度。
 
 ---
 
@@ -228,18 +233,16 @@ erase_multiplane_last   = "60D0"
 
 ---
 
-## 6. 本机环境现状与前置准备
+## 6. 本机环境与工具链
 
-开工前已检查本机环境：
-- **已具备**：`clang++` / `g++`、`node` (`v26.12.1`) / `npm`、`python3`。
-- **待安装**：`rustc` / `cargo`（Rust 工具链，可通过官方 `rustup` 一键安装）。
-- 待你确认启动 Phase 1 时，将先完成 Rust 工具链准备，再初始化 Cargo Workspace。
+- **已就绪**：`rustc 1.100.1` / `cargo 1.100.1`（`~/.cargo/bin`）、`clang++` / `g++`、`node` (`v26.12.1`) / `npm`、`python3`、`gh`（GitHub CLI）。
+- **私有仓库**：`https://github.com/dranklim/ufs-trace-to-nfi`（`main` 分支，`v0.1.0` / `v0.1.1` 标签）。
 
 ---
 
 ## 7. 分阶段开发路线图与验收标准
 
-### Phase 1 — 核心引擎 MVP（CLI 闭环跑通）
+### Phase 1 — 核心引擎 MVP（✅ 已完成并验收）
 - **任务**：
   1. 初始化 Cargo Workspace 与 `profiles/ymtc_x4_9070.toml`。
   2. 实现流式 Trace 解析器，兼容样本中的 `READ(10/16)`、`WRITE(10/16)`、`UNMAP`、`SYNC` 及 `DME/Query` 过滤。
@@ -259,13 +262,16 @@ erase_multiplane_last   = "60D0"
   - **纯统计模式（`--format stats-only`）**：耗时 **0.58s**（约 **172 万行/秒**），**Peak RSS = 47.6 MB**。
   - **单元测试**：`cargo test` 13/13 全部通过，零编译警告。
 
-### Phase 3 — 轻量图形界面（GUI）（✅ 已完成并验收）
+### Phase 3 — 轻量图形界面（GUI）（✅ 已完成并验收，`v0.1.1` 加固）
 - **任务**：
-  1. 搭建单二进制离线本地 Web 看板 `crates/nfi-gui`（`nfi-gui` 自动启动 `127.0.0.1:7878` 并打开浏览器），支持 macOS 原生文件选择框直读大 Trace、拖拽上传小文件、可视化快捷编辑与完整 TOML 编辑/校验/保存、实时进度与速率显示。
-  2. 统计看板可视化：Channel / CE / Die / Plane 四维负载均衡堆叠柱状图、Die × Plane 负载热力图、4KB/8KB/12KB/16KB 读数据量分布图、Host vs NFI 重复/连续/随机读对比图、NFI 指令分布图、可按 Op/CH/Plane/关键词筛选的分页 NFI 命令预览表，以及一键下载 `stats.json` 和流式下载 CSV。
-- **验收结果**：
-  - 全量 Workspace 零警告编译通过，13/13 单元测试全部通过；
-  - 端到端接口实测通过（样本 Trace 4,215 条 NFI 命令 10.95 ms 完成，8×6 Die×Plane 矩阵、前 1,000 条预览、CSV 4,216 行下载与 `stats.json` 导出均校验一致）。
+  1. 搭建单二进制离线本地 Web 看板 `crates/nfi-gui`（`nfi-gui` 自动启动 `127.0.0.1:7878` 并打开浏览器），支持 macOS 原生文件选择框直读大 Trace、拖拽上传小文件、可视化快捷编辑与完整 TOML 编辑/校验/保存、**基于字节的实时 0%–100% 进度条**与速率显示、可选 `stats.json` 落盘路径及断连容错恢复。
+  2. 统计看板可视化：Channel / CE / Die / Plane 四维负载均衡堆叠柱状图、Die × Plane 负载热力图、4KB/8KB/12KB/16KB 读数据量分布图、Host vs NFI 首读/重复/连续/随机读对比图、写放大 (WA) KPI、NFI 指令分布图、可按 Op/CH/Plane/关键词筛选的分页 NFI 命令预览表，以及一键下载 `stats.json` 和流式下载 CSV。
+- **`v0.1.1` 审计加固摘要**：
+  - 修复混合 Block（SLC/TLC）冷读预映射页别名碰撞（升级为基于前缀和的 O(log WL) 严格双射映射）；
+  - 修复超大范围 `UNMAP` 逐页遍历卡死问题（改为 chunk 粒度跳过未分配块 + 释放整块）；
+  - 强化 `page2wl_rules` 上界校验（`wltype_seg < wls_per_block`）、未列示 LUN 与显式偏移避让、CSV/TSV 自动识别分隔符及 `28h` 后缀 Opcode 解析；
+  - 统计口径补齐：`first_touch` 首读分离、`bus_data_out_cmds` 独立对账、`wb_write_overwrite_4k_units`、`dropped_wb_4k_units`、`write_amplification`；
+  - 验收结果：`cargo clippy --workspace --all-targets -- -D warnings` 零警告，`cargo test` **16/16 全部通过**，100 万行 `--release` 全量 CSV **0.90s**（Peak RSS **48.0 MB**），纯统计 **0.60s**（Peak RSS **47.7 MB**）。
 
 ### Phase 4 — 超大 Trace 压测与扩展能力预留
 - **任务**：
