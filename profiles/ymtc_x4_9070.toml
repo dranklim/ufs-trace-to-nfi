@@ -8,12 +8,15 @@ description = "YMTC X4-9070 6-Plane 16KB 3D TLC 默认占位模板（AIPR读 + 8
 [trace]
 # 样本 Trace 中 1 LBA = 4096B (4KB)；如其他 Trace 为 512B 扇区可改为 512
 host_sector_size_bytes = 4096
+# 跳过 CSV 中 match=False 的未匹配残缺行（默认 true）
+skip_unmatched = true
+# 多 LUN 未在 lun_offsets 中显式指定时，自动按 lun * default_lun_stride_glpa 隔离 GLPA 空间（默认 2^32 = 16TB/LUN）
+default_lun_stride_glpa = 4294967296
 
-# 按 LUN（十进制或 0x 十六进制字符串）配置起始 GLPA 偏移量（单位：4KB）
-# 未列出的 LUN 默认偏移为 0
+# 如需自定义特定 LUN 的起始 GLPA 偏移（单位：4KB），可在此显式配置（不可重复映射到同一偏移）
 [trace.lun_offsets]
-"0x00" = 0
-"0x04" = 0
+# "0x00" = 0
+# "0x04" = 4294967296
 
 [nand]
 channels = 2              # [占位] 后续按板卡实际 Channel 数修改
@@ -22,12 +25,11 @@ dies_per_ce = 2           # [占位] 后续按板卡实际 Die/CE 数修改
 planes_per_die = 6        # X4-9070 公开规格：6-Plane
 blocks_per_plane = 1024   # [占位] 后续按 Datasheet 修改
 wls_per_block = 1024      # [占位] 后续按 Datasheet 修改
-pages_per_wl = 3          # TLC: Lower(0), Middle(1), Upper(2)
 page_size_kb = 16         # X4-9070 公开规格：16KB
 mapping_unit_kb = 4       # 4KB 逻辑映射单元 (GLPA)
 default_blk_type = "tlc_default"
 
-# 基于规则的 GPPA.PAGE -> (wl_type, wl_idx, page_offset) 分段表（省去 PageTrans Table）
+# 基于规则的 GPPA.PAGE -> (wl_type, wl_idx, page_offset) 分段表（唯一真相源，省去 PageTrans Table）
 # 每个 blk_type 最多支持 32 段；wl_type 编码：0=SLC, 1=MLC, 2=TLC, 3=QLC
 [nand.page2wl_rules.tlc_default]
 blk_type_id = 0
@@ -37,7 +39,7 @@ wltype_list = [2]         # [占位] 对应各段 wl_type (2=TLC)，如 [0, 2, 0
 
 [ftl]
 mode = "tlc_only"
-# cold_read_policy: "deterministic_map" (默认，确定性预映射并回填 L2P) | "skip_unmapped"
+# cold_read_policy: "deterministic_map" (默认，按 FTL 同款 Plane 竖排规则预映射并回填 L2P) | "skip_unmapped"
 cold_read_policy = "deterministic_map"
 # read_mode: "aipr" (默认，异步独立 Plane 读，不做 MP 读) | "multiplane"
 read_mode = "aipr"

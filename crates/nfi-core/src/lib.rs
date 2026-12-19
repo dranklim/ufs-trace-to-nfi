@@ -25,7 +25,7 @@ pub fn run_pipeline<R: Read, E: NfiExporter>(
     reader: R,
     exporter: &mut E,
 ) -> Result<SimStats> {
-    let mut parser = TraceParser::from_reader(reader)?;
+    let mut parser = TraceParser::from_reader_with_config(reader, cfg)?;
     let fe = Frontend::new(cfg);
     let mut ftl = FtlEngine::new(cfg.clone())?;
     let mut stats = SimStats::new(cfg);
@@ -35,6 +35,12 @@ pub fn run_pipeline<R: Read, E: NfiExporter>(
         match &event {
             HostEvent::Filtered { opcode, command } => {
                 stats.record_filtered(opcode, command);
+            }
+            HostEvent::SkippedUnmatched => {
+                stats.host.skipped_unmatched_cmds += 1;
+            }
+            HostEvent::MalformedIo { .. } => {
+                stats.host.malformed_io_cmds += 1;
             }
             _ => {
                 if let Some(req) = fe.translate(&event) {
@@ -408,5 +414,87 @@ send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
         let mut cfg2 = SimConfig::from_toml_str(sample_toml()).unwrap();
         cfg2.nfi.opcodes.program_multiplane_page_end = "   ".into();
         assert!(cfg2.validate().is_err());
+
+        // Duplicate explicit LUN offsets must be rejected
+        let mut cfg3 = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg3.trace.lun_offsets.insert("0x00".into(), 0);
+        cfg3.trace.lun_offsets.insert("0x04".into(), 0);
+        assert!(cfg3.validate().is_err());
+    }
+
+    #[test]
+    fn test_multi_lun_isolation_and_unmap_chunk_fallback_and_unmatched_skip() {
+        let cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        // 1. LUN 0x00 LBA 10 and LUN 0x04 LBA 10 must map to distinct GLPAs (no L2P collision)
+        // 2. match=False row is skipped and counted in skipped_unmatched_cmds
+        // 3. UNMAP with byte_sizes=-1 and chunksize_raw=2 falls back to 2 * 4KB = 8KB unmap
+        // 4. Malformed READ with byte_sizes=-1 and chunksize_raw=0 counts in malformed_io_cmds
+        let trace = "\
+match,send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+True,1,1,0x00,0x28,READ (10),10,4096,1
+True,2,2,0x04,0x28,READ (10),10,4096,1
+False,3,3,0x04,0x28,READ (10),20,4096,1
+True,4,4,0x04,0x42,UNMAP,10,-1,2
+True,5,5,0x04,0x28,READ (10),30,-1,0
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        assert_eq!(stats.host.read_cmds, 2);
+        assert_eq!(stats.host.unmap_cmds, 1);
+        assert_eq!(stats.host.unmap_4k_units, 2);
+        assert_eq!(stats.host.skipped_unmatched_cmds, 1);
+        assert_eq!(stats.host.malformed_io_cmds, 1);
+        // Both LUNs cold-read distinctly (if they collided, the second would be a warm read!)
+        assert_eq!(stats.ftl.cold_read_4k_units, 2);
+        assert_eq!(stats.ftl.warm_read_4k_units, 0);
+        assert_ne!(exporter.commands[0].glpa_start, exporter.commands[1].glpa_start);
+    }
+
+    #[test]
+    fn test_read_data_out_does_not_double_count_loads_and_ce_stats_populated() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.ftl.emit_read_data_out = true;
+        let trace = "\
+send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1,0x04,0x28,READ (10),0,4096,1
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        // Emits 1 AIPR_READ + 1 READ_DATA_OUT = 2 total commands
+        assert_eq!(exporter.commands.len(), 2);
+        assert_eq!(stats.nfi.total_cmds, 2);
+        assert_eq!(stats.nfi.op_counts.get("AIPR_READ").copied(), Some(1));
+        assert_eq!(stats.nfi.op_counts.get("READ_DATA_OUT").copied(), Some(1));
+        // Read load & 4KB size distribution must count ONCE (not doubled by READ_DATA_OUT)
+        let total_ch_reads: u64 = stats.nfi.per_channel.values().map(|v| v.read_ops).sum();
+        let total_ce_reads: u64 = stats.nfi.per_ce.values().map(|v| v.read_ops).sum();
+        assert_eq!(total_ch_reads, 1);
+        assert_eq!(total_ce_reads, 1);
+        assert_eq!(stats.nfi.per_ce.len(), 4); // 2 CH * 2 CE
+        assert_eq!(stats.nfi.read_size_dist_kb.get(&4).copied(), Some(1));
+    }
+
+    #[test]
+    fn test_cold_read_matches_plane_major_vertical_layout() {
+        let cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        // Sequential 48KB cold read (12 * 4KB = 3 * 16KB pages starting at aligned LBA 0):
+        // Under Plane-major vertical layout, all 3 pages (LP/MP/UP) must land on the SAME Plane (Plane 0)
+        // on pages 0, 1, 2 (WL 0), producing 1 random + 2 sequential_next_page reads!
+        let trace = "\
+send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1,0x00,0x28,READ (10),0,49152,12
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        assert_eq!(exporter.commands.len(), 3);
+        for (idx, cmd) in exporter.commands.iter().enumerate() {
+            assert_eq!(cmd.plane, 0);
+            assert_eq!(cmd.wl_idx, 0);
+            assert_eq!(cmd.page_offset, idx as u8);
+        }
+        assert_eq!(stats.nfi.read_pattern.sequential_next_page_cmds, 2);
     }
 }

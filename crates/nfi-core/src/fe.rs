@@ -32,6 +32,7 @@ pub enum FeRequest {
 pub struct Frontend {
     host_sector_size_bytes: u64,
     mapping_unit_bytes: u64,
+    default_lun_stride_glpa: u64,
     lun_offsets: HashMap<u8, u64>,
 }
 
@@ -40,6 +41,7 @@ impl Frontend {
         Self {
             host_sector_size_bytes: cfg.trace.host_sector_size_bytes,
             mapping_unit_bytes: cfg.nand.mapping_unit_kb as u64 * 1024,
+            default_lun_stride_glpa: cfg.trace.default_lun_stride_glpa,
             lun_offsets: cfg.parsed_lun_offsets(),
         }
     }
@@ -79,12 +81,14 @@ impl Frontend {
                 line_index: *line_index,
                 tag: *tag,
             }),
-            HostEvent::Filtered { .. } => None,
+            HostEvent::Filtered { .. }
+            | HostEvent::SkippedUnmatched
+            | HostEvent::MalformedIo { .. } => None,
         }
     }
 
     /// Split and align [lba * sector_size, lba * sector_size + byte_size) to 4KB GLPA units
-    /// and add the LUN base offset.
+    /// and add the LUN base offset (using explicit `lun_offsets` or isolated `lun * default_lun_stride_glpa`).
     pub fn lba_to_glpa_range(&self, cmd: &HostIoCmd) -> (u64, u64) {
         let start_byte = cmd.lba.saturating_mul(self.host_sector_size_bytes);
         let end_byte = start_byte.saturating_add(cmd.byte_size);
@@ -93,7 +97,11 @@ impl Frontend {
         let end_unit = end_byte.div_ceil(self.mapping_unit_bytes);
         let count = end_unit.saturating_sub(start_unit).max(1);
 
-        let lun_base = self.lun_offsets.get(&cmd.lun).copied().unwrap_or(0);
+        let lun_base = self
+            .lun_offsets
+            .get(&cmd.lun)
+            .copied()
+            .unwrap_or_else(|| (cmd.lun as u64).saturating_mul(self.default_lun_stride_glpa));
         (lun_base.saturating_add(start_unit), count)
     }
 }

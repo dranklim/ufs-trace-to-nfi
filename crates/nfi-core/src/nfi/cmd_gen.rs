@@ -2,24 +2,47 @@ use crate::config::OpcodeConfig;
 use crate::nfi::addr::{PageTranslator, ResolvedPage, WlType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum NfiOpType {
-    SingleProg,
-    MpProgMid,
+    SingleProg = 0,
+    MpProgMid = 1,
     /// Intermediate TLC/MLC/QLC page end in One-shot Multi-plane Program (e.g. 801A on LP/MP last plane)
-    MpProgPageEnd,
-    MpProgLast,
+    MpProgPageEnd = 2,
+    MpProgLast = 3,
     /// Asynchronous Independent Plane Read (default read mode, no MP read grouping)
-    AiprRead,
-    SingleRead,
-    MpReadMid,
-    MpReadLast,
-    ReadDataOut,
-    SingleErase,
-    MpEraseMid,
-    MpEraseLast,
+    AiprRead = 4,
+    SingleRead = 5,
+    MpReadMid = 6,
+    MpReadLast = 7,
+    ReadDataOut = 8,
+    SingleErase = 9,
+    MpEraseMid = 10,
+    MpEraseLast = 11,
 }
 
 impl NfiOpType {
+    pub const COUNT: usize = 12;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::SingleProg,
+        Self::MpProgMid,
+        Self::MpProgPageEnd,
+        Self::MpProgLast,
+        Self::AiprRead,
+        Self::SingleRead,
+        Self::MpReadMid,
+        Self::MpReadLast,
+        Self::ReadDataOut,
+        Self::SingleErase,
+        Self::MpEraseMid,
+        Self::MpEraseLast,
+    ];
+
+    #[inline]
+    pub fn as_index(self) -> usize {
+        self as usize
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SingleProg => "SINGLE_PROG",

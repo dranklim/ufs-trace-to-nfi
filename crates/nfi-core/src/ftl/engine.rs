@@ -91,6 +91,10 @@ impl FtlEngine {
                     }
                     self.l2p.unmap(glpa);
                 }
+                // Compact write_buf tombstones if excessive unmaps accumulate before flush
+                if self.write_buf.len() > self.wb_index.len() * 2 + 256 {
+                    self.compact_write_buf();
+                }
             }
             FeRequest::SyncCache { line_index, tag } => {
                 stats.host.sync_cmds += 1;
@@ -128,6 +132,19 @@ impl FtlEngine {
         stats.ftl.final_wl = self.allocator.current_wl();
         stats.ftl.l2p_allocated_chunks = self.l2p.allocated_chunks();
         Ok(())
+    }
+
+    fn compact_write_buf(&mut self) {
+        let mut new_buf = Vec::with_capacity(self.wb_index.len().max(64));
+        self.wb_index.clear();
+        for unit in self.write_buf.drain(..) {
+            if unit.valid {
+                let idx = new_buf.len();
+                self.wb_index.insert(unit.glpa, idx);
+                new_buf.push(unit);
+            }
+        }
+        self.write_buf = new_buf;
     }
 
     fn handle_read<E: NfiExporter>(

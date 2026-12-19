@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::config::SimConfig;
-use crate::nfi::cmd_gen::{NfiCommand, NfiOpCategory};
+use crate::nfi::cmd_gen::{NfiCommand, NfiOpCategory, NfiOpType};
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct HostReadPatternStats {
@@ -38,6 +38,8 @@ pub struct HostStats {
     pub unmap_cmds: u64,
     pub sync_cmds: u64,
     pub filtered_cmds: u64,
+    pub skipped_unmatched_cmds: u64,
+    pub malformed_io_cmds: u64,
     pub filtered_by_command: BTreeMap<String, u64>,
     pub read_4k_units: u64,
     pub write_4k_units: u64,
@@ -70,6 +72,7 @@ pub struct TargetLoad {
 }
 
 impl TargetLoad {
+    #[inline]
     fn record(&mut self, cat: NfiOpCategory, units: u32) {
         match cat {
             NfiOpCategory::Read => {
@@ -100,9 +103,11 @@ pub struct NfiStats {
     pub multiplane_prog_groups: u64,
     pub multiplane_erase_groups: u64,
     pub per_channel: BTreeMap<u16, TargetLoad>,
+    pub per_ce: BTreeMap<String, TargetLoad>,
     pub per_die: BTreeMap<String, TargetLoad>,
     pub per_plane: BTreeMap<u16, TargetLoad>,
     pub channel_skew_pct: f64,
+    pub ce_skew_pct: f64,
     pub die_skew_pct: f64,
 }
 
@@ -128,11 +133,33 @@ pub struct SimStats {
     #[serde(skip)]
     mapping_unit_kb: u32,
     #[serde(skip)]
+    units_per_page: usize,
+    #[serde(skip)]
+    channels: usize,
+    #[serde(skip)]
+    ces_per_channel: usize,
+    #[serde(skip)]
+    dies_per_ce: usize,
+    #[serde(skip)]
+    planes_per_die: usize,
+    #[serde(skip)]
     last_host_read: Option<LastHostRead>,
     #[serde(skip)]
     last_nfi_read_global: Option<LastNfiReadAddr>,
     #[serde(skip)]
-    last_nfi_read_per_plane: BTreeMap<(u16, u16, u16, u16), (u32, u32)>,
+    last_nfi_read_per_plane: Vec<Option<(u32, u32)>>,
+    #[serde(skip)]
+    op_counts_arr: [u64; NfiOpType::COUNT],
+    #[serde(skip)]
+    read_size_buckets: Vec<u64>,
+    #[serde(skip)]
+    ch_loads: Vec<TargetLoad>,
+    #[serde(skip)]
+    ce_loads: Vec<TargetLoad>,
+    #[serde(skip)]
+    die_loads: Vec<TargetLoad>,
+    #[serde(skip)]
+    plane_loads: Vec<TargetLoad>,
     pub host: HostStats,
     pub ftl: FtlStats,
     pub nfi: NfiStats,
@@ -140,32 +167,36 @@ pub struct SimStats {
 
 impl SimStats {
     pub fn new(cfg: &SimConfig) -> Self {
-        let mut s = Self {
+        let channels = cfg.nand.channels as usize;
+        let ces_per_channel = cfg.nand.ces_per_channel as usize;
+        let dies_per_ce = cfg.nand.dies_per_ce as usize;
+        let planes_per_die = cfg.nand.planes_per_die as usize;
+        let units_per_page = cfg.units_per_page();
+        let total_ces = channels * ces_per_channel;
+        let total_dies = total_ces * dies_per_ce;
+        let total_planes = total_dies * planes_per_die;
+
+        Self {
             profile_name: cfg.profile.name.clone(),
             mapping_unit_kb: cfg.nand.mapping_unit_kb as u32,
-            ..Default::default()
-        };
-        // Pre-populate read size buckets (e.g. 4, 8, 12, 16 KB for 16KB page / 4KB unit)
-        let units = cfg.units_per_page() as u32;
-        for u in 1..=units {
-            s.nfi
-                .read_size_dist_kb
-                .insert(u * cfg.nand.mapping_unit_kb as u32, 0);
+            units_per_page,
+            channels,
+            ces_per_channel,
+            dies_per_ce,
+            planes_per_die,
+            last_host_read: None,
+            last_nfi_read_global: None,
+            last_nfi_read_per_plane: vec![None; total_planes],
+            op_counts_arr: [0; NfiOpType::COUNT],
+            read_size_buckets: vec![0; units_per_page + 1],
+            ch_loads: vec![TargetLoad::default(); channels],
+            ce_loads: vec![TargetLoad::default(); total_ces],
+            die_loads: vec![TargetLoad::default(); total_dies],
+            plane_loads: vec![TargetLoad::default(); planes_per_die],
+            host: HostStats::default(),
+            ftl: FtlStats::default(),
+            nfi: NfiStats::default(),
         }
-        // Pre-populate all configured channels, dies, and planes so zero-traffic units show up in skew calculation
-        for ch in 0..cfg.nand.channels {
-            s.nfi.per_channel.insert(ch, TargetLoad::default());
-            for ce in 0..cfg.nand.ces_per_channel {
-                for die in 0..cfg.nand.dies_per_ce {
-                    let key = format!("CH{ch}_CE{ce}_D{die}");
-                    s.nfi.per_die.insert(key, TargetLoad::default());
-                }
-            }
-        }
-        for p in 0..cfg.nand.planes_per_die {
-            s.nfi.per_plane.insert(p, TargetLoad::default());
-        }
-        s
     }
 
     pub fn record_host_read(&mut self, glpa_start: u64, glpa_count: u64) {
@@ -208,26 +239,37 @@ impl SimStats {
         *self.host.filtered_by_command.entry(label).or_insert(0) += 1;
     }
 
+    /// Hot-path NFI statistics recorder: O(1) flat array indexing with ZERO heap allocations.
+    #[inline]
     pub fn record_nfi_cmd(&mut self, cmd: &NfiCommand) {
         self.nfi.total_cmds += 1;
-        *self
-            .nfi
-            .op_counts
-            .entry(cmd.op_type.as_str().to_string())
-            .or_insert(0) += 1;
+        self.op_counts_arr[cmd.op_type.as_index()] += 1;
 
-        let cat = cmd.op_type.category();
+        // ReadDataOut (05E0) is a bus transfer phase following an array read; do not double-count
+        // read ops, read data units, read size distribution, or read locality pattern.
+        if cmd.op_type == NfiOpType::ReadDataOut {
+            return;
+        }
+
+        let ch = cmd.ch as usize;
+        let ce = cmd.ce as usize;
+        let die = cmd.die as usize;
+        let plane = cmd.plane as usize;
+
+        let ce_idx = ch * self.ces_per_channel + ce;
+        let die_idx = ce_idx * self.dies_per_ce + die;
+        let plane_global_idx = die_idx * self.planes_per_die + plane;
+
         if matches!(
             cmd.op_type,
-            crate::nfi::cmd_gen::NfiOpType::AiprRead
-                | crate::nfi::cmd_gen::NfiOpType::SingleRead
-                | crate::nfi::cmd_gen::NfiOpType::MpReadMid
-                | crate::nfi::cmd_gen::NfiOpType::MpReadLast
+            NfiOpType::AiprRead
+                | NfiOpType::SingleRead
+                | NfiOpType::MpReadMid
+                | NfiOpType::MpReadLast
         ) {
-            let sectors = cmd.sector_mask.count_ones();
-            if sectors > 0 {
-                let unit_kb = self.mapping_unit_kb.max(4);
-                *self.nfi.read_size_dist_kb.entry(sectors * unit_kb).or_insert(0) += 1;
+            let sectors = cmd.sector_mask.count_ones() as usize;
+            if sectors > 0 && sectors < self.read_size_buckets.len() {
+                self.read_size_buckets[sectors] += 1;
             }
 
             let cur_addr = LastNfiReadAddr {
@@ -243,56 +285,99 @@ impl SimStats {
             }
             self.last_nfi_read_global = Some(cur_addr);
 
-            let plane_key = (cmd.ch, cmd.ce, cmd.die, cmd.plane);
             let units = sectors as u64;
-            match self.last_nfi_read_per_plane.get(&plane_key).copied() {
-                Some((prev_blk, prev_page))
-                    if prev_blk == cmd.block && prev_page == cmd.gppa_page =>
-                {
-                    self.nfi.read_pattern.repeat_same_page_cmds += 1;
-                    self.nfi.read_pattern.repeat_4k_units += units;
+            if let Some(slot) = self.last_nfi_read_per_plane.get_mut(plane_global_idx) {
+                match *slot {
+                    Some((prev_blk, prev_page))
+                        if prev_blk == cmd.block && prev_page == cmd.gppa_page =>
+                    {
+                        self.nfi.read_pattern.repeat_same_page_cmds += 1;
+                        self.nfi.read_pattern.repeat_4k_units += units;
+                    }
+                    Some((prev_blk, prev_page))
+                        if prev_blk == cmd.block
+                            && cmd.gppa_page == prev_page.saturating_add(1) =>
+                    {
+                        self.nfi.read_pattern.sequential_next_page_cmds += 1;
+                        self.nfi.read_pattern.sequential_4k_units += units;
+                    }
+                    _ => {
+                        self.nfi.read_pattern.random_cmds += 1;
+                        self.nfi.read_pattern.random_4k_units += units;
+                    }
                 }
-                Some((prev_blk, prev_page))
-                    if prev_blk == cmd.block && cmd.gppa_page == prev_page.saturating_add(1) =>
-                {
-                    self.nfi.read_pattern.sequential_next_page_cmds += 1;
-                    self.nfi.read_pattern.sequential_4k_units += units;
-                }
-                _ => {
-                    self.nfi.read_pattern.random_cmds += 1;
-                    self.nfi.read_pattern.random_4k_units += units;
-                }
+                *slot = Some((cmd.block, cmd.gppa_page));
             }
-            self.last_nfi_read_per_plane
-                .insert(plane_key, (cmd.block, cmd.gppa_page));
         }
-        self.nfi
-            .per_channel
-            .entry(cmd.ch)
-            .or_default()
-            .record(cat, cmd.glpa_count);
 
-        let die_key = format!("CH{}_CE{}_D{}", cmd.ch, cmd.ce, cmd.die);
-        self.nfi
-            .per_die
-            .entry(die_key)
-            .or_default()
-            .record(cat, cmd.glpa_count);
-
-        self.nfi
-            .per_plane
-            .entry(cmd.plane)
-            .or_default()
-            .record(cat, cmd.glpa_count);
+        let cat = cmd.op_type.category();
+        if let Some(load) = self.ch_loads.get_mut(ch) {
+            load.record(cat, cmd.glpa_count);
+        }
+        if let Some(load) = self.ce_loads.get_mut(ce_idx) {
+            load.record(cat, cmd.glpa_count);
+        }
+        if let Some(load) = self.die_loads.get_mut(die_idx) {
+            load.record(cat, cmd.glpa_count);
+        }
+        if let Some(load) = self.plane_loads.get_mut(plane) {
+            load.record(cat, cmd.glpa_count);
+        }
     }
 
+    /// Materialize serializable maps and skew percentages once after streaming completes.
     pub fn finalize(&mut self) {
-        self.nfi.channel_skew_pct = compute_skew_pct(
-            self.nfi.per_channel.values().map(|v| v.total_ops),
-        );
-        self.nfi.die_skew_pct = compute_skew_pct(
-            self.nfi.per_die.values().map(|v| v.total_ops),
-        );
+        self.nfi.op_counts.clear();
+        for op in NfiOpType::ALL {
+            let cnt = self.op_counts_arr[op.as_index()];
+            if cnt > 0 {
+                self.nfi.op_counts.insert(op.as_str().to_string(), cnt);
+            }
+        }
+
+        self.nfi.read_size_dist_kb.clear();
+        for u in 1..=self.units_per_page {
+            let kb = (u as u32) * self.mapping_unit_kb;
+            self.nfi.read_size_dist_kb.insert(kb, self.read_size_buckets[u]);
+        }
+
+        self.nfi.per_channel.clear();
+        for (ch, load) in self.ch_loads.iter().enumerate() {
+            self.nfi.per_channel.insert(ch as u16, load.clone());
+        }
+
+        self.nfi.per_ce.clear();
+        for ch in 0..self.channels {
+            for ce in 0..self.ces_per_channel {
+                let idx = ch * self.ces_per_channel + ce;
+                self.nfi
+                    .per_ce
+                    .insert(format!("CH{ch}_CE{ce}"), self.ce_loads[idx].clone());
+            }
+        }
+
+        self.nfi.per_die.clear();
+        for ch in 0..self.channels {
+            for ce in 0..self.ces_per_channel {
+                for die in 0..self.dies_per_ce {
+                    let idx = (ch * self.ces_per_channel + ce) * self.dies_per_ce + die;
+                    self.nfi.per_die.insert(
+                        format!("CH{ch}_CE{ce}_D{die}"),
+                        self.die_loads[idx].clone(),
+                    );
+                }
+            }
+        }
+
+        self.nfi.per_plane.clear();
+        for (p, load) in self.plane_loads.iter().enumerate() {
+            self.nfi.per_plane.insert(p as u16, load.clone());
+        }
+
+        self.nfi.channel_skew_pct =
+            compute_skew_pct(self.ch_loads.iter().map(|v| v.total_ops));
+        self.nfi.ce_skew_pct = compute_skew_pct(self.ce_loads.iter().map(|v| v.total_ops));
+        self.nfi.die_skew_pct = compute_skew_pct(self.die_loads.iter().map(|v| v.total_ops));
     }
 
     pub fn to_json_pretty(&self) -> std::result::Result<String, serde_json::Error> {
@@ -303,7 +388,7 @@ impl SimStats {
         let mut out = String::new();
         out.push_str(&format!("=== Simulation Summary ({}) ===\n", self.profile_name));
         out.push_str(&format!(
-            "Host Events : total={}, READ={} ({}x4KB), WRITE={} ({}x4KB), UNMAP={} ({}x4KB), SYNC={}, Filtered={}\n",
+            "Host Events : total={}, READ={} ({}x4KB), WRITE={} ({}x4KB), UNMAP={} ({}x4KB), SYNC={}, Filtered={}, Unmatched={}, Malformed={}\n",
             self.host.total_events,
             self.host.read_cmds,
             self.host.read_4k_units,
@@ -313,6 +398,8 @@ impl SimStats {
             self.host.unmap_4k_units,
             self.host.sync_cmds,
             self.host.filtered_cmds,
+            self.host.skipped_unmatched_cmds,
+            self.host.malformed_io_cmds,
         ));
         out.push_str(&format!(
             "FTL Summary : wb_read_hit_4k={}, warm_read_4k={}, cold_read_4k={}, skipped_cold_4k={}, pu_flushed={}, dummy_pad_4k={}, superblocks_opened={}, L2P_chunks={}\n",
@@ -326,12 +413,13 @@ impl SimStats {
             self.ftl.l2p_allocated_chunks,
         ));
         out.push_str(&format!(
-            "NFI Summary : total_cmds={}, mp_read_groups={}, mp_prog_groups={}, mp_erase_groups={}, ch_skew={:.2}%, die_skew={:.2}%\n",
+            "NFI Summary : total_cmds={}, mp_read_groups={}, mp_prog_groups={}, mp_erase_groups={}, ch_skew={:.2}%, ce_skew={:.2}%, die_skew={:.2}%\n",
             self.nfi.total_cmds,
             self.nfi.multiplane_read_groups,
             self.nfi.multiplane_prog_groups,
             self.nfi.multiplane_erase_groups,
             self.nfi.channel_skew_pct,
+            self.nfi.ce_skew_pct,
             self.nfi.die_skew_pct,
         ));
         out.push_str("NFI Op Counts:\n");
@@ -371,6 +459,13 @@ impl SimStats {
             out.push_str(&format!(
                 "  - CH{}: total={} (R={}, P={}, E={})\n",
                 ch, load.total_ops, load.read_ops, load.prog_ops, load.erase_ops
+            ));
+        }
+        out.push_str("CE Load Balance:\n");
+        for (ce, load) in &self.nfi.per_ce {
+            out.push_str(&format!(
+                "  - {:<12}: total={} (R={}, P={}, E={})\n",
+                ce, load.total_ops, load.read_ops, load.prog_ops, load.erase_ops
             ));
         }
         out.push_str("Die Load Balance:\n");

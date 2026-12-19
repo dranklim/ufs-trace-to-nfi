@@ -28,12 +28,20 @@ pub struct ProfileMeta {
 pub struct TraceConfig {
     #[serde(default = "default_host_sector_size")]
     pub host_sector_size_bytes: u64,
+    #[serde(default = "default_true")]
+    pub skip_unmatched: bool,
+    #[serde(default = "default_lun_stride_glpa")]
+    pub default_lun_stride_glpa: u64,
     #[serde(default)]
     pub lun_offsets: HashMap<String, u64>,
 }
 
 fn default_host_sector_size() -> u64 {
     4096
+}
+
+fn default_lun_stride_glpa() -> u64 {
+    1u64 << 32
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -44,7 +52,6 @@ pub struct NandConfig {
     pub planes_per_die: u16,
     pub blocks_per_plane: u32,
     pub wls_per_block: u32,
-    pub pages_per_wl: u16,
     pub page_size_kb: u16,
     pub mapping_unit_kb: u16,
     #[serde(default = "default_blk_type_name")]
@@ -190,12 +197,29 @@ impl SimConfig {
                 "trace.host_sector_size_bytes must be a non-zero power of two".into(),
             ));
         }
+        if self.trace.default_lun_stride_glpa == 0 {
+            return Err(CoreError::Config(
+                "trace.default_lun_stride_glpa must be > 0 to isolate LUN GLPA spaces".into(),
+            ));
+        }
 
-        // Validate LUN keys parse cleanly
-        for k in self.trace.lun_offsets.keys() {
-            parse_u8_hex_or_dec(k).ok_or_else(|| {
+        // Validate LUN keys parse cleanly and no two distinct LUNs share the exact same base offset
+        let mut seen_luns = HashSet::new();
+        let mut seen_offsets = HashSet::new();
+        for (k, &off) in &self.trace.lun_offsets {
+            let lun = parse_u8_hex_or_dec(k).ok_or_else(|| {
                 CoreError::Config(format!("invalid LUN key in trace.lun_offsets: '{k}'"))
             })?;
+            if !seen_luns.insert(lun) {
+                return Err(CoreError::Config(format!(
+                    "duplicate LUN {lun} in trace.lun_offsets"
+                )));
+            }
+            if !seen_offsets.insert(off) {
+                return Err(CoreError::Config(format!(
+                    "duplicate GLPA base offset {off} across multiple LUNs in trace.lun_offsets"
+                )));
+            }
         }
 
         let n = &self.nand;
@@ -205,7 +229,6 @@ impl SimConfig {
             || n.planes_per_die == 0
             || n.blocks_per_plane == 0
             || n.wls_per_block == 0
-            || n.pages_per_wl == 0
         {
             return Err(CoreError::Config(
                 "all NAND geometry counts must be > 0".into(),
@@ -324,18 +347,6 @@ impl SimConfig {
         self.nand.channels as usize
             * self.nand.ces_per_channel as usize
             * self.nand.dies_per_ce as usize
-    }
-
-    /// Number of 4KB mapping units in one Die's Multi-plane TLC PU:
-    /// planes_per_die * pages_per_wl * (page_size_kb / mapping_unit_kb)
-    pub fn units_per_die_pu(&self) -> usize {
-        self.nand.planes_per_die as usize
-            * self.nand.pages_per_wl as usize
-            * self.units_per_page()
-    }
-
-    pub fn pages_per_block(&self) -> u32 {
-        self.nand.wls_per_block * self.nand.pages_per_wl as u32
     }
 
     pub fn default_blk_type_id(&self) -> u8 {

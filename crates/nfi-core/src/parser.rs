@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use crate::config::parse_u8_hex_or_dec;
+use crate::config::{parse_u8_hex_or_dec, SimConfig};
 use crate::error::{CoreError, Result};
 
 /// Standard SCSI / UFS opcodes handled on the data path.
@@ -40,10 +40,17 @@ pub enum HostEvent {
         opcode: String,
         command: String,
     },
+    SkippedUnmatched,
+    MalformedIo {
+        line_index: u64,
+        opcode: String,
+        command: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ColMap {
+    match_col: Option<usize>,
     send_line_index: Option<usize>,
     tag: Option<usize>,
     lun: Option<usize>,
@@ -59,18 +66,36 @@ pub struct TraceParser<R: Read> {
     cols: ColMap,
     record: csv::StringRecord,
     row_seq: u64,
+    host_sector_size_bytes: u64,
+    skip_unmatched: bool,
 }
 
 impl TraceParser<BufReader<File>> {
-    pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn from_path(path: impl AsRef<Path>, cfg: &SimConfig) -> Result<Self> {
         let file = File::open(path)?;
         let buf = BufReader::with_capacity(256 * 1024, file);
-        Self::from_reader(buf)
+        Self::from_reader_with_config(buf, cfg)
     }
 }
 
 impl<R: Read> TraceParser<R> {
+    pub fn from_reader_with_config(reader: R, cfg: &SimConfig) -> Result<Self> {
+        Self::from_reader_opts(
+            reader,
+            cfg.trace.host_sector_size_bytes,
+            cfg.trace.skip_unmatched,
+        )
+    }
+
     pub fn from_reader(reader: R) -> Result<Self> {
+        Self::from_reader_opts(reader, 4096, true)
+    }
+
+    pub fn from_reader_opts(
+        reader: R,
+        host_sector_size_bytes: u64,
+        skip_unmatched: bool,
+    ) -> Result<Self> {
         let mut csv_reader = csv::ReaderBuilder::new()
             .has_headers(true)
             .flexible(true)
@@ -96,6 +121,7 @@ impl<R: Read> TraceParser<R> {
             .ok_or_else(|| CoreError::Config("trace CSV missing 'byte_sizes' column".into()))?;
 
         let cols = ColMap {
+            match_col: map.get("match").copied(),
             send_line_index: map
                 .get("send_line_index")
                 .or_else(|| map.get("line_index"))
@@ -114,6 +140,8 @@ impl<R: Read> TraceParser<R> {
             cols,
             record: csv::StringRecord::new(),
             row_seq: 0,
+            host_sector_size_bytes,
+            skip_unmatched,
         })
     }
 
@@ -123,6 +151,16 @@ impl<R: Read> TraceParser<R> {
                 return Ok(None);
             }
             self.row_seq += 1;
+
+            if self.skip_unmatched {
+                if let Some(col) = self.cols.match_col {
+                    if let Some(m) = self.record.get(col) {
+                        if m.trim().eq_ignore_ascii_case("false") {
+                            return Ok(Some(HostEvent::SkippedUnmatched));
+                        }
+                    }
+                }
+            }
 
             let opcode_raw = self.record.get(self.cols.opcode).unwrap_or("").trim();
             if opcode_raw.is_empty() {
@@ -166,7 +204,8 @@ impl<R: Read> TraceParser<R> {
                     if let Some(cmd) = self.parse_io_cmd(line_index, tag, lun_opt, opcode) {
                         return Ok(Some(HostEvent::Read(cmd)));
                     }
-                    return Ok(Some(HostEvent::Filtered {
+                    return Ok(Some(HostEvent::MalformedIo {
+                        line_index,
                         opcode: opcode_raw.to_string(),
                         command: command_name.to_string(),
                     }));
@@ -175,7 +214,8 @@ impl<R: Read> TraceParser<R> {
                     if let Some(cmd) = self.parse_io_cmd(line_index, tag, lun_opt, opcode) {
                         return Ok(Some(HostEvent::Write(cmd)));
                     }
-                    return Ok(Some(HostEvent::Filtered {
+                    return Ok(Some(HostEvent::MalformedIo {
+                        line_index,
                         opcode: opcode_raw.to_string(),
                         command: command_name.to_string(),
                     }));
@@ -184,7 +224,8 @@ impl<R: Read> TraceParser<R> {
                     if let Some(cmd) = self.parse_io_cmd(line_index, tag, lun_opt, opcode) {
                         return Ok(Some(HostEvent::Unmap(cmd)));
                     }
-                    return Ok(Some(HostEvent::Filtered {
+                    return Ok(Some(HostEvent::MalformedIo {
+                        line_index,
                         opcode: opcode_raw.to_string(),
                         command: command_name.to_string(),
                     }));
@@ -222,14 +263,6 @@ impl<R: Read> TraceParser<R> {
     ) -> Option<HostIoCmd> {
         let lun = lun_opt?;
         let lba = self.record.get(self.cols.lba)?.parse::<u64>().ok()?;
-        let byte_size_i64 = self
-            .record
-            .get(self.cols.byte_sizes)?
-            .parse::<i64>()
-            .ok()?;
-        if byte_size_i64 <= 0 {
-            return None;
-        }
         let chunk_raw = self
             .cols
             .chunksize_raw
@@ -237,13 +270,24 @@ impl<R: Read> TraceParser<R> {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
 
+        let byte_size = match self
+            .record
+            .get(self.cols.byte_sizes)
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            Some(v) if v > 0 => v as u64,
+            // Fallback for UNMAP/IO rows where byte_sizes is -1/0 but chunksize_raw holds valid block count
+            _ if chunk_raw > 0 => chunk_raw.saturating_mul(self.host_sector_size_bytes),
+            _ => return None,
+        };
+
         Some(HostIoCmd {
             line_index,
             tag,
             lun,
             opcode,
             lba,
-            byte_size: byte_size_i64 as u64,
+            byte_size,
             chunk_raw,
         })
     }

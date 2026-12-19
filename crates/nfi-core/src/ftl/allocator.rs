@@ -21,6 +21,12 @@ pub struct AllocatedPu {
     pub needs_erase: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WlPageLayout {
+    base_page: u32,
+    pages_in_wl: u32,
+}
+
 /// Sequential Superblock allocator unified with the 32-segment `Page2WlTable`:
 /// 1. Queries `PageTranslator` at `current_page_start` to determine current `(wl_type, wl_idx, pages_in_wl)`
 ///    — automatically supporting both pure TLC and hybrid SLC/MLC/TLC/QLC blocks.
@@ -38,7 +44,8 @@ pub struct SuperblockAllocator {
     wls_per_block: u32,
     planes_per_die: u16,
     units_per_page: usize,
-    pages_per_block: u32,
+    wl_layouts: Vec<WlPageLayout>,
+    cold_nominal_pages_per_wl: u64,
     cold_block_base: u32,
     cold_block_count: u32,
     default_blk_type: u8,
@@ -62,11 +69,13 @@ impl SuperblockAllocator {
             (blocks_per_plane, 0, blocks_per_plane)
         };
 
-        let pages_per_block = compute_total_pages_for_wls(
-            &translator,
-            cfg.default_blk_type_id(),
-            cfg.nand.wls_per_block,
-        );
+        let blk_type = cfg.default_blk_type_id();
+        let wl_layouts = build_wl_layouts(&translator, blk_type, cfg.nand.wls_per_block);
+        let cold_nominal_pages_per_wl = wl_layouts
+            .iter()
+            .map(|w| w.pages_in_wl as u64)
+            .max()
+            .unwrap_or(3);
 
         Self {
             die_slots,
@@ -78,10 +87,11 @@ impl SuperblockAllocator {
             wls_per_block: cfg.nand.wls_per_block,
             planes_per_die: cfg.nand.planes_per_die,
             units_per_page: cfg.units_per_page(),
-            pages_per_block,
+            wl_layouts,
+            cold_nominal_pages_per_wl,
             cold_block_base,
             cold_block_count,
-            default_blk_type: cfg.default_blk_type_id(),
+            default_blk_type: blk_type,
             erase_on_new_block: cfg.ftl.erase_on_new_block,
             superblocks_opened: 0,
             translator,
@@ -152,23 +162,28 @@ impl SuperblockAllocator {
         })
     }
 
-    /// Deterministically map a cold (unwritten) GLPA into the pre-existing physical space.
-    /// Stripes sequential 16KB pages across Plane -> parallel DieSlot -> Page -> Block so
-    /// sequential host reads balance across CH/CE/Die/Plane.
+    /// Deterministically map a cold (unwritten) GLPA using the exact same Plane-major vertical
+    /// layout as FTL writes:
+    /// 4KB offset -> LP/MP/UP within Plane (48KB) -> Plane 0..5 (288KB/Die) -> parallel Die -> WL -> Block.
     pub fn deterministic_cold_gppa(&self, glpa: u64) -> Gppa {
         let offset_4k = (glpa % self.units_per_page as u64) as u8;
         let page_unit = glpa / self.units_per_page as u64;
 
-        let plane = (page_unit % self.planes_per_die as u64) as u16;
-        let rem_after_plane = page_unit / self.planes_per_die as u64;
+        let page_in_wl_raw = (page_unit % self.cold_nominal_pages_per_wl) as u32;
+        let plane_unit = page_unit / self.cold_nominal_pages_per_wl;
 
-        let die_idx = (rem_after_plane % self.die_slots.len() as u64) as usize;
+        let plane = (plane_unit % self.planes_per_die as u64) as u16;
+        let die_unit = plane_unit / self.planes_per_die as u64;
+
+        let die_idx = (die_unit % self.die_slots.len() as u64) as usize;
         let slot = self.die_slots[die_idx];
-        let rem_after_die = rem_after_plane / self.die_slots.len() as u64;
+        let wl_unit = die_unit / self.die_slots.len() as u64;
 
-        let page = (rem_after_die % self.pages_per_block as u64) as u32;
-        let block_off = ((rem_after_die / self.pages_per_block as u64)
-            % self.cold_block_count as u64) as u32;
+        let wl_idx = (wl_unit % self.wls_per_block as u64) as usize;
+        let wl_layout = self.wl_layouts[wl_idx];
+        let page = wl_layout.base_page + (page_in_wl_raw % wl_layout.pages_in_wl);
+
+        let block_off = ((wl_unit / self.wls_per_block as u64) % self.cold_block_count as u64) as u32;
         let block = self.cold_block_base + block_off;
 
         Gppa::encode(
@@ -198,19 +213,23 @@ impl SuperblockAllocator {
     }
 }
 
-fn compute_total_pages_for_wls(
+fn build_wl_layouts(
     translator: &PageTranslator,
     blk_type: u8,
     wls_per_block: u32,
-) -> u32 {
+) -> Vec<WlPageLayout> {
+    let mut layouts = Vec::with_capacity(wls_per_block as usize);
     let mut page = 0u32;
-    let mut wl_done = 0u32;
-    while wl_done < wls_per_block {
+    for _ in 0..wls_per_block {
         let resolved = translator.resolve(blk_type, page);
-        page += resolved.wl_type.pages_per_wl();
-        wl_done += 1;
+        let pages_in_wl = resolved.wl_type.pages_per_wl();
+        layouts.push(WlPageLayout {
+            base_page: page,
+            pages_in_wl,
+        });
+        page += pages_in_wl;
     }
-    page.max(1)
+    layouts
 }
 
 fn build_die_slots(cfg: &SimConfig) -> Vec<DieSlot> {

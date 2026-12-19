@@ -133,10 +133,12 @@ description = "YMTC X4-9070 6-Plane 16KB TLC 默认占位模板"
 
 [trace]
 host_sector_size_bytes = 4096
-# 可按需为各 LUN 指定 GLPA 起始偏移（未配置则自动按默认策略映射）
+skip_unmatched = true
+default_lun_stride_glpa = 4294967296
+# 未显式配置时自动按 lun * default_lun_stride_glpa 隔离多 LUN 空间；如需覆盖可在此显式配置
 [trace.lun_offsets]
-0x00 = 0
-0x04 = 0
+# "0x00" = 0
+# "0x04" = 4294967296
 
 [nand]
 channels = 2              # [占位] 后续按板卡实际 CH 数修改
@@ -145,7 +147,6 @@ dies_per_ce = 2           # [占位] 后续按板卡实际 Die 数修改
 planes_per_die = 6        # X4-9070 公开规格：6-Plane
 blocks_per_plane = 1024   # [占位] 后续按 Datasheet 修改
 wls_per_block = 1024      # [占位] 后续按 Datasheet 修改
-pages_per_wl = 3          # TLC: Lower(0) / Middle(1) / Upper(2)
 page_size_kb = 16         # X4-9070 公开规格：16KB
 mapping_unit_kb = 4
 
@@ -253,9 +254,9 @@ erase_multiplane_last   = "60D0"
   2. 抽象 `NfiExporter` 插件口，落地流式 `CsvExporter` 与零落盘 `NullExporter`（CLI `--format stats-only`）。
   3. 完善配置校验与友好报错（64-bit GPPA 位宽上限校验、32 段 `page2wl` 整除与连续性校验、必填指令码非空校验）。
 - **实测验收结果（`--release`，100 万行 61MB 合成 Trace → 140 万条 121MB NFI CSV）**：
-  - **全量流式导出（`--format csv`）**：耗时 **1.07s**（约 **93.5 万行/秒**），**Peak RSS = 48.0 MB**（其中 L2P 紧凑分页表占 45.3 MB，写出 121MB CSV 仅增加约 278 KB 缓冲内存）。
-  - **纯统计模式（`--format stats-only`）**：耗时 **0.76s**（约 **131 万行/秒**），**Peak RSS = 47.8 MB**。
-  - **单元测试**：`cargo test` 10/10 全部通过，零编译警告。
+  - **全量流式导出（`--format csv`）**：耗时 **0.86s**（约 **116 万行/秒**），**Peak RSS = 47.9 MB**（其中 L2P 紧凑分页表占 45.3 MB，写出 121MB CSV 仅增加约 278 KB 缓冲内存）。
+  - **纯统计模式（`--format stats-only`）**：耗时 **0.58s**（约 **172 万行/秒**），**Peak RSS = 47.6 MB**。
+  - **单元测试**：`cargo test` 13/13 全部通过，零编译警告。
 
 ### Phase 3 — 轻量图形界面（GUI）
 - **任务**：
