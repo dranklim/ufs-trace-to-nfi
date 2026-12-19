@@ -1,0 +1,69 @@
+# YMTC X4-9070 (Xtacking 4.0, 3D TLC, 6-Plane, 16KB Page) 占位配置模板
+# 标注 [占位] 的参数可待后续拿到实际板卡配置与颗粒 Datasheet 后直接替换。
+
+[profile]
+name = "YMTC_X4_9070_TLC_Placeholder"
+description = "YMTC X4-9070 6-Plane 16KB 3D TLC 默认占位模板（AIPR读 + 8011/801A/8010 One-shot MP写）"
+
+[trace]
+# 样本 Trace 中 1 LBA = 4096B (4KB)；如其他 Trace 为 512B 扇区可改为 512
+host_sector_size_bytes = 4096
+
+# 按 LUN（十进制或 0x 十六进制字符串）配置起始 GLPA 偏移量（单位：4KB）
+# 未列出的 LUN 默认偏移为 0
+[trace.lun_offsets]
+"0x00" = 0
+"0x04" = 0
+
+[nand]
+channels = 2              # [占位] 后续按板卡实际 Channel 数修改
+ces_per_channel = 2       # [占位] 后续按板卡实际 CE/CH 数修改
+dies_per_ce = 2           # [占位] 后续按板卡实际 Die/CE 数修改
+planes_per_die = 6        # X4-9070 公开规格：6-Plane
+blocks_per_plane = 1024   # [占位] 后续按 Datasheet 修改
+wls_per_block = 1024      # [占位] 后续按 Datasheet 修改
+pages_per_wl = 3          # TLC: Lower(0), Middle(1), Upper(2)
+page_size_kb = 16         # X4-9070 公开规格：16KB
+mapping_unit_kb = 4       # 4KB 逻辑映射单元 (GLPA)
+default_blk_type = "tlc_default"
+
+# 基于规则的 GPPA.PAGE -> (wl_type, wl_idx, page_offset) 分段表（省去 PageTrans Table）
+# 每个 blk_type 最多支持 32 段；wl_type 编码：0=SLC, 1=MLC, 2=TLC, 3=QLC
+[nand.page2wl_rules.tlc_default]
+blk_type_id = 0
+page2wl_seg = [0]         # [占位] 混合 Block 可配置多段起始 page，如 [0, 8, 3080]
+wltype_seg  = [0]         # [占位] 对应各段起始 wl，如 [0, 8, 1032]
+wltype_list = [2]         # [占位] 对应各段 wl_type (2=TLC)，如 [0, 2, 0]
+
+[ftl]
+mode = "tlc_only"
+# cold_read_policy: "deterministic_map" (默认，确定性预映射并回填 L2P) | "skip_unmapped"
+cold_read_policy = "deterministic_map"
+# read_mode: "aipr" (默认，异步独立 Plane 读，不做 MP 读) | "multiplane"
+read_mode = "aipr"
+# 单 Die 凑满 1 个 Multi-plane TLC PU (Plane 0..5 各 LP/MP/UP = 288KB) 后切下一个并行单元的顺序
+parallel_order = ["channel", "ce", "die"]
+# 切换至新 Superblock / 首次写入新 Block 时是否自动生成 Erase 命令
+erase_on_new_block = true
+# SYNCHRONIZE CACHE 或 Trace 结束时，未凑满一个 PU 的写缓冲是否补 Dummy 强制刷盘
+flush_pad_dummy = true
+# 是否在读命令后显式拆出 05E0 (Random Data Out) 独立行（默认关闭）
+emit_read_data_out = false
+
+[nfi.opcodes]
+# 指令前缀默认留空；若特定颗粒协议需要（如 01h/02h/03h 或 09h）直接填入即可
+tlc_program_prefix = { lower = "", middle = "", upper = "" }
+tlc_read_prefix    = { lower = "", middle = "", upper = "" }
+
+program_single              = "8010"
+program_multiplane_mid      = "8011"
+program_multiplane_page_end = "801A"
+program_multiplane_last     = "8010"
+read_aipr                   = "0030"
+read_single                 = "0030"
+read_multiplane_mid         = "0032"
+read_multiplane_last        = "0030"
+read_data_out               = "05E0"
+erase_single                = "60D0"
+erase_multiplane_mid        = "60D1"
+erase_multiplane_last       = "60D0"

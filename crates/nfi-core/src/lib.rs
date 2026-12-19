@@ -1,0 +1,412 @@
+pub mod config;
+pub mod error;
+pub mod export;
+pub mod fe;
+pub mod ftl;
+pub mod nfi;
+pub mod parser;
+pub mod stats;
+
+use std::io::Read;
+use std::path::Path;
+
+use config::SimConfig;
+use error::Result;
+use export::csv_exporter::CsvExporter;
+use export::NfiExporter;
+use fe::Frontend;
+use ftl::engine::FtlEngine;
+use parser::{HostEvent, TraceParser};
+use stats::SimStats;
+
+/// Run full streaming Host -> FE -> FTL -> NFI pipeline from a reader into any `NfiExporter`.
+pub fn run_pipeline<R: Read, E: NfiExporter>(
+    cfg: &SimConfig,
+    reader: R,
+    exporter: &mut E,
+) -> Result<SimStats> {
+    let mut parser = TraceParser::from_reader(reader)?;
+    let fe = Frontend::new(cfg);
+    let mut ftl = FtlEngine::new(cfg.clone())?;
+    let mut stats = SimStats::new(cfg);
+
+    while let Some(event) = parser.next_event()? {
+        stats.host.total_events += 1;
+        match &event {
+            HostEvent::Filtered { opcode, command } => {
+                stats.record_filtered(opcode, command);
+            }
+            _ => {
+                if let Some(req) = fe.translate(&event) {
+                    ftl.process_request(&req, exporter, &mut stats)?;
+                }
+            }
+        }
+    }
+
+    ftl.finish(exporter, &mut stats)?;
+    exporter.finish()?;
+    stats.finalize();
+    Ok(stats)
+}
+
+/// Convenience helper for file-to-file CSV conversion.
+pub fn run_file_to_csv(
+    cfg: &SimConfig,
+    trace_path: impl AsRef<Path>,
+    output_csv_path: impl AsRef<Path>,
+) -> Result<SimStats> {
+    let file = std::fs::File::open(trace_path)?;
+    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    let mut exporter = CsvExporter::create(output_csv_path)?;
+    run_pipeline(cfg, reader, &mut exporter)
+}
+
+/// Convenience helper for stats-only streaming analysis without writing a stimulus file.
+pub fn run_file_stats_only(
+    cfg: &SimConfig,
+    trace_path: impl AsRef<Path>,
+) -> Result<SimStats> {
+    let file = std::fs::File::open(trace_path)?;
+    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    let mut exporter = export::NullExporter;
+    run_pipeline(cfg, reader, &mut exporter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Page2WlRuleConfig, validate_page2wl_rule};
+    use crate::export::VecExporter;
+    use crate::nfi::addr::{Gppa, Page2WlTable, WlType};
+    use crate::nfi::cmd_gen::NfiOpType;
+
+    fn sample_toml() -> &'static str {
+        include_str!("../../../profiles/ymtc_x4_9070.toml")
+    }
+
+    #[test]
+    fn test_page2wl_rule_single_and_hybrid_segments() {
+        // Hybrid block:
+        // seg 0: pages 0..8     -> 8 SLC WLs (wl 0..8), wl_type = 0 (1 page/WL)
+        // seg 1: pages 8..3080  -> 1024 TLC WLs (wl 8..1032), wl_type = 2 (3 pages/WL)
+        // seg 2: pages 3080..3088 -> 2 QLC WLs (wl 1032..1034), wl_type = 3 (4 pages/WL)
+        // seg 3: pages 3088..   -> MLC WLs (wl 1034..), wl_type = 1 (2 pages/WL)
+        let rule = Page2WlRuleConfig {
+            blk_type_id: 1,
+            page2wl_seg: vec![0, 8, 3080, 3088],
+            wltype_seg: vec![0, 8, 1032, 1034],
+            wltype_list: vec![0, 2, 3, 1],
+        };
+        validate_page2wl_rule("hybrid", &rule).expect("hybrid rule should be valid");
+        let tbl = Page2WlTable::from_config(&rule).unwrap();
+
+        let p0 = tbl.resolve(0);
+        assert_eq!((p0.wl_type, p0.wl_idx, p0.page_offset), (WlType::Slc, 0, 0));
+
+        let p7 = tbl.resolve(7);
+        assert_eq!((p7.wl_type, p7.wl_idx, p7.page_offset), (WlType::Slc, 7, 0));
+
+        let p8 = tbl.resolve(8);
+        assert_eq!((p8.wl_type, p8.wl_idx, p8.page_offset), (WlType::Tlc, 8, 0));
+
+        let p9 = tbl.resolve(9);
+        assert_eq!((p9.wl_type, p9.wl_idx, p9.page_offset), (WlType::Tlc, 8, 1));
+
+        let p10 = tbl.resolve(10);
+        assert_eq!((p10.wl_type, p10.wl_idx, p10.page_offset), (WlType::Tlc, 8, 2));
+
+        let p11 = tbl.resolve(11);
+        assert_eq!((p11.wl_type, p11.wl_idx, p11.page_offset), (WlType::Tlc, 9, 0));
+
+        let p3083 = tbl.resolve(3083);
+        assert_eq!((p3083.wl_type, p3083.wl_idx, p3083.page_offset), (WlType::Qlc, 1032, 3));
+
+        let p3089 = tbl.resolve(3089);
+        assert_eq!((p3089.wl_type, p3089.wl_idx, p3089.page_offset), (WlType::Mlc, 1034, 1));
+    }
+
+    #[test]
+    fn test_page2wl_rule_rejects_inconsistent_wl_seg() {
+        let bad_rule = Page2WlRuleConfig {
+            blk_type_id: 2,
+            page2wl_seg: vec![0, 8],
+            wltype_seg: vec![0, 9], // should be 8
+            wltype_list: vec![0, 2],
+        };
+        assert!(validate_page2wl_rule("bad", &bad_rule).is_err());
+    }
+
+    #[test]
+    fn test_gppa_bitpack_roundtrip() {
+        let g = Gppa::encode(3, 15, 7, 5, 5, 12345, 9876, 3);
+        assert!(g.is_valid());
+        assert_eq!(g.blk_type(), 3);
+        assert_eq!(g.ch(), 15);
+        assert_eq!(g.ce(), 7);
+        assert_eq!(g.die(), 5);
+        assert_eq!(g.plane(), 5);
+        assert_eq!(g.block(), 12345);
+        assert_eq!(g.page(), 9876);
+        assert_eq!(g.offset_4k(), 3);
+    }
+
+    #[test]
+    fn test_fe_4k_alignment_and_lun_offset() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.trace.host_sector_size_bytes = 512;
+        cfg.trace.lun_offsets.insert("0x04".into(), 1000);
+        let fe = Frontend::new(&cfg);
+
+        // LBA 7 * 512 = 3584, size = 1024 -> spans [3584, 4608) -> crosses 4KB boundary (units 0 and 1)
+        let cmd = parser::HostIoCmd {
+            line_index: 1,
+            tag: Some(1),
+            lun: 4,
+            opcode: parser::OP_READ_10,
+            lba: 7,
+            byte_size: 1024,
+            chunk_raw: 2,
+        };
+        let (glpa_start, glpa_count) = fe.lba_to_glpa_range(&cmd);
+        assert_eq!(glpa_start, 1000);
+        assert_eq!(glpa_count, 2);
+    }
+
+    #[test]
+    fn test_cold_read_consistency_and_plane_major_oneshot_mp_write() {
+        let cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        // 1. Cold read LBA 100 twice -> hits same physical location; second read is warm; AIPR_READ (0030)
+        // 2. Write 288KB (72 * 4KB = 1 full 6-Plane TLC PU) starting at LBA 100:
+        //    - FTL packs Plane-major: Plane 0 = LBA 100..111 (LP 100..103, MP 104..107, UP 108..111),
+        //      Plane 1 = LBA 112..123, ..., Plane 5 = LBA 160..171.
+        //    - NFI emits:
+        //      LP: 5x 8011 + 1x 801A
+        //      MP: 5x 8011 + 1x 801A
+        //      UP: 5x 8011 + 1x 8010
+        // 3. Read LBA 104 (Plane 0 MP) and LBA 112 (Plane 1 LP) -> verifies Plane-major L2P placement!
+        let trace = "\
+send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1,0x04,0x28,READ (10),100,4096,1
+2,2,0x04,0x28,READ (10),100,4096,1
+3,3,0x04,0x2a,WRITE (10),100,294912,72
+4,4,0x04,0x28,READ (10),104,4096,1
+5,5,0x04,0x28,READ (10),112,4096,1
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        assert_eq!(stats.ftl.cold_read_4k_units, 1);
+        assert_eq!(stats.ftl.warm_read_4k_units, 3);
+        assert_eq!(stats.ftl.pu_flushed_count, 1);
+        assert_eq!(stats.ftl.dummy_pad_4k_units, 0);
+        assert_eq!(stats.nfi.multiplane_read_groups, 0); // AIPR mode: no MP read
+
+        // First two cmds are AIPR cold read + warm read at identical physical coordinates
+        let r1 = &exporter.commands[0];
+        let r2 = &exporter.commands[1];
+        assert_eq!(r1.op_type, NfiOpType::AiprRead);
+        assert_eq!(r1.nand_cmd, "0030");
+        assert!(r1.is_cold_read);
+        assert!(!r2.is_cold_read);
+        assert_eq!(
+            (r1.ch, r1.ce, r1.die, r1.plane, r1.block, r1.gppa_page),
+            (r2.ch, r2.ce, r2.die, r2.plane, r2.block, r2.gppa_page)
+        );
+
+        // Next 6 cmds are Multi-plane Erase (60D1 x5 + 60D0 x1) on block 0
+        let erases = &exporter.commands[2..8];
+        assert_eq!(erases[0].op_type, NfiOpType::MpEraseMid);
+        assert_eq!(erases[0].nand_cmd, "60D1");
+        assert_eq!(erases[5].op_type, NfiOpType::MpEraseLast);
+        assert_eq!(erases[5].nand_cmd, "60D0");
+
+        // Next 18 cmds are NFI One-shot 6-Plane TLC Multi-plane Program:
+        // LP: 5x 8011 + 1x 801A; MP: 5x 8011 + 1x 801A; UP: 5x 8011 + 1x 8010
+        let progs = &exporter.commands[8..26];
+        // Lower page (indices 0..6)
+        for i in 0..5 {
+            assert_eq!(progs[i].op_type, NfiOpType::MpProgMid);
+            assert_eq!(progs[i].nand_cmd, "8011");
+            assert_eq!(progs[i].page_offset, 0);
+            assert_eq!(progs[i].plane, i as u16);
+        }
+        assert_eq!(progs[5].op_type, NfiOpType::MpProgPageEnd);
+        assert_eq!(progs[5].nand_cmd, "801A");
+        assert_eq!(progs[5].plane, 5);
+        assert_eq!(progs[5].page_offset, 0);
+
+        // Middle page (indices 6..12)
+        for i in 0..5 {
+            assert_eq!(progs[6 + i].op_type, NfiOpType::MpProgMid);
+            assert_eq!(progs[6 + i].nand_cmd, "8011");
+            assert_eq!(progs[6 + i].page_offset, 1);
+        }
+        assert_eq!(progs[11].op_type, NfiOpType::MpProgPageEnd);
+        assert_eq!(progs[11].nand_cmd, "801A");
+        assert_eq!(progs[11].page_offset, 1);
+
+        // Upper page (indices 12..18)
+        for i in 0..5 {
+            assert_eq!(progs[12 + i].op_type, NfiOpType::MpProgMid);
+            assert_eq!(progs[12 + i].nand_cmd, "8011");
+            assert_eq!(progs[12 + i].page_offset, 2);
+        }
+        assert_eq!(progs[17].op_type, NfiOpType::MpProgLast);
+        assert_eq!(progs[17].nand_cmd, "8010");
+        assert_eq!(progs[17].page_offset, 2);
+
+        // Verify Plane-major FTL vertical mapping:
+        // LBA 104 -> Plane 0, Middle page (page_offset=1)
+        let r_p0_mp = &exporter.commands[26];
+        assert_eq!(r_p0_mp.op_type, NfiOpType::AiprRead);
+        assert_eq!(
+            (r_p0_mp.ch, r_p0_mp.ce, r_p0_mp.die, r_p0_mp.plane, r_p0_mp.block, r_p0_mp.wl_idx, r_p0_mp.page_offset),
+            (0, 0, 0, 0, 0, 0, 1)
+        );
+        // LBA 112 -> Plane 1, Lower page (page_offset=0)
+        let r_p1_lp = &exporter.commands[27];
+        assert_eq!(r_p1_lp.op_type, NfiOpType::AiprRead);
+        assert_eq!(
+            (r_p1_lp.ch, r_p1_lp.ce, r_p1_lp.die, r_p1_lp.plane, r_p1_lp.block, r_p1_lp.wl_idx, r_p1_lp.page_offset),
+            (0, 0, 0, 1, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_write_buffer_read_hit_and_unmap() {
+        let cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        // Write 16KB (4 units) at LBA 500 -> stays in Write Buffer (PU is 72 units)
+        // Read LBA 500..503 immediately -> must hit Write Buffer (0 NAND reads!)
+        // Unmap LBA 500 -> removes from WB
+        // Read LBA 500 -> now misses WB and triggers 1 cold AIPR read
+        let trace = "\
+send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1,0x04,0x2a,WRITE (10),500,16384,4
+2,2,0x04,0x28,READ (10),500,16384,4
+3,3,0x04,0x42,UNMAP,500,4096,1
+4,4,0x04,0x28,READ (10),500,4096,1
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        assert_eq!(stats.ftl.wb_read_hit_4k_units, 4);
+        assert_eq!(stats.ftl.cold_read_4k_units, 1);
+        assert_eq!(stats.nfi.op_counts.get("AIPR_READ").copied().unwrap_or(0), 1);
+    }
+
+    #[test]
+    fn test_hybrid_page2wl_allocator_and_superblock_rollover() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        // Tiny hybrid block: 1 CH, 1 CE, 1 Die, 2 Planes, 2 WLs/block:
+        // WL 0 = SLC (1 page/WL -> PU = 2*1*4 = 8 units = 32KB)
+        // WL 1 = TLC (3 pages/WL -> PU = 2*3*4 = 24 units = 96KB)
+        cfg.nand.channels = 1;
+        cfg.nand.ces_per_channel = 1;
+        cfg.nand.dies_per_ce = 1;
+        cfg.nand.planes_per_die = 2;
+        cfg.nand.wls_per_block = 2;
+        cfg.nand.blocks_per_plane = 4;
+        cfg.nand.page2wl_rules.insert(
+            "tlc_default".into(),
+            Page2WlRuleConfig {
+                blk_type_id: 0,
+                page2wl_seg: vec![0, 1],
+                wltype_seg: vec![0, 1],
+                wltype_list: vec![0, 2],
+            },
+        );
+
+        // Write 32KB (8 units) -> fills SB 0 WL 0 (SLC: 8011 + 8010)
+        // Write 96KB (24 units) -> fills SB 0 WL 1 (TLC: 8011+801A, 8011+801A, 8011+8010)
+        // Write 16KB + SYNC -> rolls over to SB 1 WL 0 (SLC) with Erase on Block 1!
+        let trace = "\
+send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1,0x04,0x2a,WRITE (10),0,32768,8
+2,2,0x04,0x2a,WRITE (10),100,98304,24
+3,3,0x04,0x2a,WRITE (10),200,16384,4
+4,4,0x04,0x35,SYNCHRONIZE CACHE (10),0,-1,0
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        assert_eq!(stats.ftl.pu_flushed_count, 3);
+        assert_eq!(stats.ftl.superblocks_opened, 2);
+        assert_eq!(stats.nfi.multiplane_erase_groups, 2);
+        // Check SLC WL 0 generated SLC commands at gppa_page 0, TLC WL 1 at gppa_page 1..3
+        assert!(exporter
+            .commands
+            .iter()
+            .any(|c| c.block == 0 && c.wl_idx == 0 && c.wl_type == WlType::Slc && c.nand_cmd == "8010"));
+        assert!(exporter
+            .commands
+            .iter()
+            .any(|c| c.block == 0 && c.wl_idx == 1 && c.wl_type == WlType::Tlc && c.nand_cmd == "801A"));
+        assert!(exporter
+            .commands
+            .iter()
+            .any(|c| c.block == 1 && c.op_type == NfiOpType::MpEraseLast));
+    }
+
+    #[test]
+    fn test_nfi_read_size_distribution_4k_8k_12k_16k() {
+        let cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        // Aligned 4KB, 8KB, 12KB, 16KB cold reads on distinct 16KB page boundaries (LBA multiples of 4)
+        let trace = "\
+send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1,0x04,0x28,READ (10),0,4096,1
+2,2,0x04,0x28,READ (10),4,8192,2
+3,3,0x04,0x28,READ (10),8,12288,3
+4,4,0x04,0x28,READ (10),12,16384,4
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        assert_eq!(stats.nfi.read_size_dist_kb.get(&4).copied(), Some(1));
+        assert_eq!(stats.nfi.read_size_dist_kb.get(&8).copied(), Some(1));
+        assert_eq!(stats.nfi.read_size_dist_kb.get(&12).copied(), Some(1));
+        assert_eq!(stats.nfi.read_size_dist_kb.get(&16).copied(), Some(1));
+    }
+
+    #[test]
+    fn test_read_pattern_repeat_sequential_and_random() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        // 1 CH, 1 CE, 1 Die, 1 Plane so consecutive 16KB reads land on page 0, page 1, page 1 (repeat), page 100 (random)
+        cfg.nand.channels = 1;
+        cfg.nand.ces_per_channel = 1;
+        cfg.nand.dies_per_ce = 1;
+        cfg.nand.planes_per_die = 1;
+
+        let trace = "\
+send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1,0x04,0x28,READ (10),0,16384,4
+2,2,0x04,0x28,READ (10),4,16384,4
+3,3,0x04,0x28,READ (10),4,16384,4
+4,4,0x04,0x28,READ (10),400,16384,4
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        // Host: cmd1=random(first), cmd2=sequential(0+4==4), cmd3=repeat(4==4), cmd4=random(400!=8)
+        assert_eq!(stats.host.read_pattern.sequential_cmds, 1);
+        assert_eq!(stats.host.read_pattern.repeat_cmds, 1);
+        assert_eq!(stats.host.read_pattern.random_cmds, 2);
+
+        // NFI: page 0 (first->random), page 1 (0+1->seq), page 1 (1==1->repeat & global_consec), page 100 (random)
+        assert_eq!(stats.nfi.read_pattern.sequential_next_page_cmds, 1);
+        assert_eq!(stats.nfi.read_pattern.repeat_same_page_cmds, 1);
+        assert_eq!(stats.nfi.read_pattern.global_consecutive_same_page_cmds, 1);
+        assert_eq!(stats.nfi.read_pattern.random_cmds, 2);
+    }
+
+    #[test]
+    fn test_config_validation_rejects_gppa_overflow_and_empty_opcode() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.nand.channels = 33; // exceeds 5-bit GPPA field
+        assert!(cfg.validate().is_err());
+
+        let mut cfg2 = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg2.nfi.opcodes.program_multiplane_page_end = "   ".into();
+        assert!(cfg2.validate().is_err());
+    }
+}
