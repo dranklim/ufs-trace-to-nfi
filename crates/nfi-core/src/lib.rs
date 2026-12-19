@@ -67,7 +67,7 @@ pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnap
                 }
             }
         }
-        if stats.host.total_events % PROGRESS_INTERVAL == 0 {
+        if stats.host.total_events.is_multiple_of(PROGRESS_INTERVAL) {
             on_progress(ProgressSnapshot {
                 host_events: stats.host.total_events,
                 nfi_cmds: stats.nfi.total_cmds,
@@ -260,11 +260,11 @@ send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
         // LP: 5x 8011 + 1x 801A; MP: 5x 8011 + 1x 801A; UP: 5x 8011 + 1x 8010
         let progs = &exporter.commands[8..26];
         // Lower page (indices 0..6)
-        for i in 0..5 {
-            assert_eq!(progs[i].op_type, NfiOpType::MpProgMid);
-            assert_eq!(progs[i].nand_cmd, "8011");
-            assert_eq!(progs[i].page_offset, 0);
-            assert_eq!(progs[i].plane, i as u16);
+        for (i, cmd) in progs.iter().enumerate().take(5) {
+            assert_eq!(cmd.op_type, NfiOpType::MpProgMid);
+            assert_eq!(cmd.nand_cmd, "8011");
+            assert_eq!(cmd.page_offset, 0);
+            assert_eq!(cmd.plane, i as u16);
         }
         assert_eq!(progs[5].op_type, NfiOpType::MpProgPageEnd);
         assert_eq!(progs[5].nand_cmd, "801A");

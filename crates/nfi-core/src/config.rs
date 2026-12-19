@@ -250,7 +250,7 @@ impl SimConfig {
                 "page_size_kb and mapping_unit_kb must be > 0".into(),
             ));
         }
-        if n.page_size_kb % n.mapping_unit_kb != 0 {
+        if !n.page_size_kb.is_multiple_of(n.mapping_unit_kb) {
             return Err(CoreError::Config(format!(
                 "page_size_kb ({}) must be divisible by mapping_unit_kb ({})",
                 n.page_size_kb, n.mapping_unit_kb
@@ -388,7 +388,7 @@ pub fn validate_page2wl_rule(name: &str, rule: &Page2WlRuleConfig) -> Result<()>
         }
         let delta_pages = p_next - p_cur;
         let pages_per_wl = rule.wltype_list[i] as u32 + 1;
-        if delta_pages % pages_per_wl != 0 {
+        if !delta_pages.is_multiple_of(pages_per_wl) {
             return Err(CoreError::Config(format!(
                 "page2wl_rules.{name}: segment {i} page span ({delta_pages}) not divisible by wl_type+1 ({pages_per_wl})"
             )));
