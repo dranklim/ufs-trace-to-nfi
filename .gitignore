@@ -1,4 +1,5 @@
 /target/
+/dist/
 *.csv
 *.json
 samples/out_*

@@ -233,7 +233,7 @@ fn open_browser(url: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd").args(["/C", "start", url]).spawn()?;
+        Command::new("cmd").args(["/C", "start", "", url]).spawn()?;
     }
     Ok(())
 }
@@ -469,10 +469,37 @@ fn pick_native_file(kind: &str) -> Result<Option<String>> {
             Ok(None)
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let script = match kind {
+            "output_csv" => {
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.SaveFileDialog; $d.Title='Choose output NFI CSV path'; $d.Filter='CSV files (*.csv)|*.csv|All files (*.*)|*.*'; $d.FileName='out_nfi_cmds.csv'; if($d.ShowDialog() -eq 'OK'){Write-Output $d.FileName}"
+            }
+            "output_stats" => {
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.SaveFileDialog; $d.Title='Choose output stats JSON path'; $d.Filter='JSON files (*.json)|*.json|All files (*.*)|*.*'; $d.FileName='out_stats.json'; if($d.ShowDialog() -eq 'OK'){Write-Output $d.FileName}"
+            }
+            _ => {
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title='Select UFS Host Trace (CSV/TXT)'; $d.Filter='Trace files (*.csv;*.txt;*.log)|*.csv;*.txt;*.log|All files (*.*)|*.*'; if($d.ShowDialog() -eq 'OK'){Write-Output $d.FileName}"
+            }
+        };
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()?;
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(path))
+            }
+        } else {
+            Ok(None)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = kind;
-        anyhow::bail!("native file picker is currently implemented for macOS; please enter the file path directly")
+        anyhow::bail!("native file picker is currently implemented for macOS and Windows; please enter the file path directly")
     }
 }
 

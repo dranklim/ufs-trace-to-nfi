@@ -1,0 +1,98 @@
+name: Release Windows Executables
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version label (e.g. v0.1.2)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x86_64 MSVC
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package Windows release archive
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag }}" -ne "") {
+            "${{ github.event.inputs.tag }}"
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } else {
+            "v" + ((Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value)
+          }
+          $pkgName = "ufs-trace-to-nfi-$tag-windows-x86_64"
+          $pkgDir = "dist/$pkgName"
+          New-Item -ItemType Directory -Force -Path "$pkgDir/profiles", "$pkgDir/samples" | Out-Null
+
+          Copy-Item "target/release/nfi-sim.exe" "$pkgDir/"
+          Copy-Item "target/release/nfi-gui.exe" "$pkgDir/"
+          Copy-Item "profiles/*.toml" "$pkgDir/profiles/"
+          Copy-Item "samples/ufs-host-trace.txt" "$pkgDir/samples/"
+          Copy-Item "README.md" "$pkgDir/"
+          Copy-Item "PROJECT_PLAN.md" "$pkgDir/"
+
+          @"
+          @echo off
+          cd /d "%~dp0"
+          echo Starting UFS Host-to-NFI GUI...
+          nfi-gui.exe --port 7878
+          pause
+          "@ | Set-Content -Path "$pkgDir/Start-GUI.bat" -Encoding Ascii
+
+          $zipPath = "dist/$pkgName.zip"
+          Compress-Archive -Path "$pkgDir/*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $pkgName.zip" | Set-Content -Path "$zipPath.sha256" -Encoding Ascii
+
+          "PKG_ZIP=$zipPath" >> $env:GITHUB_ENV
+          "PKG_SHA=$zipPath.sha256" >> $env:GITHUB_ENV
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ufs-trace-to-nfi-windows-x86_64
+          path: |
+            ${{ env.PKG_ZIP }}
+            ${{ env.PKG_SHA }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "UFS Host-to-NFI ${{ env.RELEASE_TAG }} (Windows x86_64)"
+          generate_release_notes: true
+          files: |
+            ${{ env.PKG_ZIP }}
+            ${{ env.PKG_SHA }}
