@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::config::SimConfig;
 use crate::flow_control::FlowControlStats;
-use crate::nfi::cmd_gen::{NfiCommand, NfiOpCategory, NfiOpType};
+use crate::nfi::cmd_gen::{CmdSource, NfiCommand, NfiOpCategory, NfiOpType};
 use crate::segment::SegmentSummary;
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -107,6 +107,12 @@ impl TargetLoad {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct NfiStats {
     pub total_cmds: u64,
+    /// Host-originated NFI commands (reads including cold reads, and non-dummy user-data programs)
+    pub host_cmds: u64,
+    /// FTL-originated NFI commands (erases and dummy program pads)
+    pub ftl_cmds: u64,
+    pub ftl_erase_cmds: u64,
+    pub ftl_dummy_prog_cmds: u64,
     /// Bus data-out transfer phases (`05E0`), excluded from per-channel/CE/Die/Plane array ops
     pub bus_data_out_cmds: u64,
     pub op_counts: BTreeMap<String, u64>,
@@ -271,6 +277,17 @@ impl SimStats {
     #[inline]
     pub fn record_nfi_cmd(&mut self, cmd: &NfiCommand) {
         self.nfi.total_cmds += 1;
+        match cmd.cmd_source {
+            CmdSource::Host => self.nfi.host_cmds += 1,
+            CmdSource::Ftl => {
+                self.nfi.ftl_cmds += 1;
+                if cmd.op_type.category() == NfiOpCategory::Erase {
+                    self.nfi.ftl_erase_cmds += 1;
+                } else if cmd.is_dummy {
+                    self.nfi.ftl_dummy_prog_cmds += 1;
+                }
+            }
+        }
         self.op_counts_arr[cmd.op_type.as_index()] += 1;
 
         // ReadDataOut (05E0) is a bus transfer phase following an array read; track separately
@@ -474,8 +491,12 @@ impl SimStats {
             self.ftl.l2p_allocated_chunks,
         ));
         out.push_str(&format!(
-            "NFI Summary : total_cmds={} (bus_data_out={}), mp_read_groups={}, mp_prog_groups={}, mp_erase_groups={}, ch_skew={:.2}%, ce_skew={:.2}%, die_skew={:.2}%\n",
+            "NFI Summary : total_cmds={} (HOST={}, FTL={} [erase={}, dummy={}], bus_data_out={}), mp_read_groups={}, mp_prog_groups={}, mp_erase_groups={}, ch_skew={:.2}%, ce_skew={:.2}%, die_skew={:.2}%\n",
             self.nfi.total_cmds,
+            self.nfi.host_cmds,
+            self.nfi.ftl_cmds,
+            self.nfi.ftl_erase_cmds,
+            self.nfi.ftl_dummy_prog_cmds,
             self.nfi.bus_data_out_cmds,
             self.nfi.multiplane_read_groups,
             self.nfi.multiplane_prog_groups,
@@ -568,6 +589,20 @@ impl SimStats {
                 fc.die_stall_count,
                 fc.bypassed_groups,
                 fc.max_wait_us,
+            ));
+            out.push_str(&format!(
+                "  - HOST: cmds={}, stalls={}, wait={:.2} ms, array_busy={:.2} ms\n",
+                fc.host.issued_cmds,
+                fc.host.stall_count,
+                fc.host.wait_us / 1000.0,
+                fc.host.sum_array_busy_us / 1000.0,
+            ));
+            out.push_str(&format!(
+                "  - FTL : cmds={}, stalls={}, wait={:.2} ms, array_busy={:.2} ms\n",
+                fc.ftl.issued_cmds,
+                fc.ftl.stall_count,
+                fc.ftl.wait_us / 1000.0,
+                fc.ftl.sum_array_busy_us / 1000.0,
             ));
             for ch in &fc.per_channel {
                 out.push_str(&format!(

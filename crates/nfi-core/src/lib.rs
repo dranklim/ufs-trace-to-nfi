@@ -942,8 +942,38 @@ send_line_index,send_time,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
         let text = String::from_utf8(buf).unwrap();
         let mut lines = text.lines();
         let header = lines.next().unwrap();
-        assert!(header.ends_with(",segment_id,issue_us,done_us,fc_wait_us"));
-        assert_eq!(header.split(',').count(), 24);
+        assert!(header.ends_with(",segment_id,cmd_source,issue_us,done_us,fc_wait_us"));
+        assert_eq!(header.split(',').count(), 25);
         assert_eq!(lines.count(), 19);
+    }
+
+    #[test]
+    fn test_cmd_source_host_vs_ftl_classification() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.nfi.flow_control.enabled = true;
+        cfg.ftl.erase_on_new_block = true;
+        cfg.ftl.flush_pad_dummy = true;
+
+        // Write 16KB (4x4K) + SYNC -> triggers 6 Erase (FTL) + 1 real Prog (HOST) + 17 Dummy Prog (FTL)
+        // Plus 1 cold Read (HOST)
+        let trace = "\
+send_line_index,send_time,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1.000000,1,0x04,0x2a,WRITE (10),0,16384,4
+2,1.001000,2,0x04,0x35,SYNCHRONIZE CACHE (10),0,-1,0
+3,1.002000,3,0x04,0x28,READ (10),1000,4096,1
+";
+        let mut exp = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exp).unwrap();
+        assert_eq!(stats.nfi.total_cmds, 25);
+        assert_eq!(stats.nfi.host_cmds, 2); // 1 real prog + 1 cold read
+        assert_eq!(stats.nfi.ftl_cmds, 23); // 6 erase + 17 dummy prog
+        assert_eq!(stats.nfi.ftl_erase_cmds, 6);
+        assert_eq!(stats.nfi.ftl_dummy_prog_cmds, 17);
+
+        let fc = stats.flow_control.as_ref().unwrap();
+        assert_eq!(fc.host.issued_cmds, 2);
+        assert_eq!(fc.ftl.issued_cmds, 23);
+        assert_eq!(fc.ftl.sum_array_busy_us, 7000.0); // erase tBERS goes to FTL
+        assert_eq!(fc.host.sum_array_busy_us, 335.0 + 22.0); // mixed MP prog + cold read go to HOST
     }
 }

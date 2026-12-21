@@ -15,12 +15,12 @@ pub(crate) fn write_csv_header<W: Write>(writer: &mut W, include_fc: bool) -> Re
     if include_fc {
         writeln!(
             writer,
-            "seq_id,host_line,host_tag,op_type,mp_group_id,ch,ce,die,plane,block,gppa_page,wl_type,wl_idx,page_offset,sector_mask,nand_cmd,glpa_start,glpa_count,is_cold_read,is_dummy,segment_id,issue_us,done_us,fc_wait_us"
+            "seq_id,host_line,host_tag,op_type,mp_group_id,ch,ce,die,plane,block,gppa_page,wl_type,wl_idx,page_offset,sector_mask,nand_cmd,glpa_start,glpa_count,is_cold_read,is_dummy,segment_id,cmd_source,issue_us,done_us,fc_wait_us"
         )?;
     } else {
         writeln!(
             writer,
-            "seq_id,host_line,host_tag,op_type,mp_group_id,ch,ce,die,plane,block,gppa_page,wl_type,wl_idx,page_offset,sector_mask,nand_cmd,glpa_start,glpa_count,is_cold_read,is_dummy,segment_id"
+            "seq_id,host_line,host_tag,op_type,mp_group_id,ch,ce,die,plane,block,gppa_page,wl_type,wl_idx,page_offset,sector_mask,nand_cmd,glpa_start,glpa_count,is_cold_read,is_dummy,segment_id,cmd_source"
         )?;
     }
     Ok(())
@@ -37,7 +37,7 @@ pub(crate) fn write_csv_row<W: Write>(
 
     write!(
         writer,
-        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},0x{:X},{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},0x{:X},{},{},{},{},{},{},{}",
         cmd.seq_id,
         cmd.host_line,
         tag_str,
@@ -59,6 +59,7 @@ pub(crate) fn write_csv_row<W: Write>(
         cmd.is_cold_read,
         cmd.is_dummy,
         seg_str,
+        cmd.cmd_source.as_str(),
     )?;
     if include_fc {
         let fmt_opt = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_default();

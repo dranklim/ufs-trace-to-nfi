@@ -287,6 +287,7 @@ erase_multiplane_last       = "60D0"
   2. 支持 `typical | max` 双时序角与可配置 TLC `tR`（`22 / 23 us`）、`tPROG`（`335 / 700 us`）、`tBERS`（`7000 / 16000 us`）及可选各 Channel 总线传输耗时；2 个 Channel 独立并行，同 CH 不同 Die Interleave 重叠隐藏忙碌时间。
   3. 按命令行计槽位（每条输出行占 1 槽），`tPROG / tBERS` 仅挂在组尾 `8010 / 60D0` 上，完成后整组释放；启用时 CSV 末尾追加 `issue_us,done_us,fc_wait_us` 三列（关闭时保持 21 列向后兼容）。
   4. GUI 新增「5. NFI 流控与忙闲窗口」配置卡片、「NFI 流控与忙闲窗口分析」看板（全局水位、Die 阻塞/绕过、有效并行度与隐藏时间、CH 对比条、Per-Die 明细表）以及预览表时间列；CLI 新增 `--fc-*` 系列参数。
+  5. **`v0.3.1` 补充 `HOST / FTL` 命令来源区分**：换块 `Erase` 与 `Dummy` 补零写归为 `FTL`，Host 读（含冷读）与用户数据写归为 `HOST`；输出 CSV 追加 `cmd_source` 列（关闭流控 22 列 / 启用流控 25 列），并在 `stats.json`、流控统计、GUI KPI、流控对比表与预览筛选器中独立展示。
 
 ### Phase 4 — 超大 Trace 压测与扩展能力预留
 - **任务**：

@@ -372,6 +372,8 @@
   .b-prog-end { background: rgba(6, 182, 212, 0.22); color: #67e8f9; }
   .b-erase { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
   .b-cmd { background: #1e293b; color: #f8fafc; border: 1px solid #334155; }
+  .b-src-host { background: rgba(59, 130, 246, 0.18); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
+  .b-src-ftl { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.45); }
   .empty-state {
     text-align: center;
     padding: 56px 24px;
@@ -725,6 +727,22 @@
           <span class="hint" id="fcTimingHint"></span>
         </div>
         <div class="kpi-grid" id="fcKpiGrid" style="margin-bottom:12px;"></div>
+        <div class="table-wrap" style="margin-bottom:12px;">
+          <table class="cmd-table">
+            <thead>
+              <tr>
+                <th>命令来源 (Source)</th>
+                <th>含义</th>
+                <th>命令数</th>
+                <th>占比</th>
+                <th>阻塞次数</th>
+                <th>累计等待 (ms)</th>
+                <th>累计阵列忙 (ms)</th>
+              </tr>
+            </thead>
+            <tbody id="fcSourceTbody"></tbody>
+          </table>
+        </div>
         <div class="charts-grid">
           <div>
             <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Channel 并行与时间隐藏（同 CH 不同 Die Interleave）</div>
@@ -814,6 +832,11 @@
           <span>NFI 物理命令流预览 <span class="hint" id="previewMeta"></span></span>
           <div class="row auto" style="gap:6px;">
             <select id="fSeg" onchange="onSegFilterChange()" style="width:110px;display:none;"><option value="">全部段</option></select>
+            <select id="fSource" onchange="applyFilter()" style="width:110px;">
+              <option value="">全部来源</option>
+              <option value="HOST">HOST</option>
+              <option value="FTL">FTL</option>
+            </select>
             <select id="fOp" onchange="applyFilter()" style="width:140px;"><option value="">全部 Op Type</option></select>
             <select id="fCh" onchange="applyFilter()" style="width:86px;"><option value="">全部 CH</option></select>
             <select id="fPlane" onchange="applyFilter()" style="width:96px;"><option value="">全部 Plane</option></select>
@@ -826,6 +849,7 @@
               <tr>
                 <th>Seq</th>
                 <th>Seg</th>
+                <th>Source</th>
                 <th>Host Line</th>
                 <th>Op Type</th>
                 <th>NAND Cmd</th>
@@ -1320,6 +1344,27 @@ function renderFlowControl(job) {
   `).join('');
 
   const chs = fc.per_channel || [];
+  const srcTot = Math.max(1, (fc.host?.issued_cmds || 0) + (fc.ftl?.issued_cmds || 0));
+  const srcRows = [
+    { key: 'HOST', cls: 'b-src-host', desc: 'Host 读（含冷读）与用户数据写', d: fc.host || {} },
+    { key: 'FTL', cls: 'b-src-ftl', desc: '换块 Erase 与 Dummy 补零写', d: fc.ftl || {} },
+  ];
+  document.getElementById('fcSourceTbody').innerHTML = srcRows.map(r => {
+    const cnt = r.d.issued_cmds || 0;
+    const pct = ((cnt / srcTot) * 100).toFixed(1);
+    return `
+      <tr>
+        <td><span class="badge ${r.cls}">${r.key}</span></td>
+        <td style="color:var(--muted)">${r.desc}</td>
+        <td>${cnt.toLocaleString()}</td>
+        <td>${pct}%</td>
+        <td>${(r.d.stall_count || 0).toLocaleString()}</td>
+        <td>${((r.d.wait_us || 0) / 1000).toFixed(2)}</td>
+        <td>${((r.d.sum_array_busy_us || 0) / 1000).toFixed(2)}</td>
+      </tr>
+    `;
+  }).join('');
+
   const maxSum = Math.max(1e-6, ...chs.map(c => c.sum_array_busy_us));
   document.getElementById('fcChannelBox').innerHTML = chs.map(c => {
     const activeW = (c.active_span_us / maxSum) * 100;
@@ -1437,9 +1482,18 @@ function renderActiveStats(job) {
   const busNote = s.nfi.bus_data_out_cmds > 0 ? ` · 05E0:${s.nfi.bus_data_out_cmds.toLocaleString()}` : '';
   const dropNote = s.ftl.dropped_wb_4k_units > 0 ? ` · 未刷丢弃:${s.ftl.dropped_wb_4k_units}x4K` : '';
   const scopePrefix = activeSeg ? `[Seg ${activeSeg.segment_id}] ` : '';
+  const srcHost = s.nfi.host_cmds ?? 0;
+  const srcFtl = s.nfi.ftl_cmds ?? 0;
+  const srcTot = Math.max(1, srcHost + srcFtl);
+  const srcHostPct = (srcHost / srcTot) * 100;
+  const srcFtlPct = (srcFtl / srcTot) * 100;
+  const srcBar = `<div class="rw-bar" title="NFI 来源分布: HOST ${srcHost} (${srcHostPct.toFixed(1)}%) / FTL ${srcFtl} (${srcFtlPct.toFixed(1)}%)">` +
+    `<div class="bar-seg seg-read" style="width:${srcHostPct.toFixed(2)}%"></div>` +
+    `<div class="bar-seg seg-erase" style="width:${srcFtlPct.toFixed(2)}%"></div>` +
+    `</div>`;
   const kpi2Sub = activeSeg
-    ? `${activeSeg.duration_ms.toFixed(1)} ms · R ${activeSeg.read_mb_s.toFixed(1)} / W ${activeSeg.write_mb_s.toFixed(1)} MB/s${busNote}`
-    : `${job.elapsed_ms.toFixed(1)} ms · ${rate.toLocaleString()} 行/s${busNote}`;
+    ? `${activeSeg.duration_ms.toFixed(1)} ms · HOST:${srcHost} FTL:${srcFtl} (E:${s.nfi.ftl_erase_cmds ?? 0}/D:${s.nfi.ftl_dummy_prog_cmds ?? 0})${busNote}`
+    : `HOST:${srcHost.toLocaleString()} FTL:${srcFtl.toLocaleString()} (E:${s.nfi.ftl_erase_cmds ?? 0}/D:${s.nfi.ftl_dummy_prog_cmds ?? 0}) · ${job.elapsed_ms.toFixed(1)} ms${busNote}`;
   const kpis = [
     {
       label: `${scopePrefix}Host 总事件`,
@@ -1450,6 +1504,7 @@ function renderActiveStats(job) {
     {
       label: `${scopePrefix}NFI 物理命令总数`,
       val: s.nfi.total_cmds.toLocaleString(),
+      extra: srcBar,
       sub: kpi2Sub,
     },
     {
@@ -1661,6 +1716,7 @@ function fillSelect(id, label, items) {
 function applyFilter() {
   const all = STATE.lastJob?.preview_cmds || [];
   const fSeg = document.getElementById('fSeg').value;
+  const fSource = document.getElementById('fSource').value;
   const fOp = document.getElementById('fOp').value;
   const fCh = document.getElementById('fCh').value;
   const fPlane = document.getElementById('fPlane').value;
@@ -1668,11 +1724,12 @@ function applyFilter() {
 
   STATE.filteredCmds = all.filter(c => {
     if (fSeg !== '' && String(c.segment_id ?? '') !== fSeg) return false;
+    if (fSource && (c.cmd_source || 'HOST') !== fSource) return false;
     if (fOp && c.op_type !== fOp) return false;
     if (fCh !== '' && String(c.ch) !== fCh) return false;
     if (fPlane !== '' && String(c.plane) !== fPlane) return false;
     if (q) {
-      const hay = `${c.seq_id} ${c.segment_id ?? ''} ${c.host_line} ${c.op_type} ${c.nand_cmd} ${c.glpa_start ?? ''}`.toLowerCase();
+      const hay = `${c.seq_id} ${c.segment_id ?? ''} ${c.cmd_source ?? ''} ${c.host_line} ${c.op_type} ${c.nand_cmd} ${c.glpa_start ?? ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1700,6 +1757,7 @@ function renderCmdTable() {
     <tr>
       <td>${c.seq_id}</td>
       <td>${c.segment_id != null ? `S${c.segment_id}` : '-'}</td>
+      <td><span class="badge ${c.cmd_source === 'FTL' ? 'b-src-ftl' : 'b-src-host'}">${escapeHtml(c.cmd_source || 'HOST')}</span></td>
       <td>${c.host_line}${c.host_tag != null ? ` <span style="color:var(--muted)">#${c.host_tag}</span>` : ''}</td>
       <td><span class="badge ${badgeCls(c.op_type)}">${escapeHtml(c.op_type)}</span></td>
       <td><span class="badge b-cmd">${escapeHtml(c.nand_cmd)}</span></td>

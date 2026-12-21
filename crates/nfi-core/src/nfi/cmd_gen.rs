@@ -85,6 +85,37 @@ pub enum NfiOpCategory {
     Erase,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CmdSource {
+    #[default]
+    Host,
+    Ftl,
+}
+
+impl CmdSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "HOST",
+            Self::Ftl => "FTL",
+        }
+    }
+}
+
+#[inline]
+pub fn classify_cmd_source(op_type: NfiOpType, is_dummy: bool) -> CmdSource {
+    if is_dummy
+        || matches!(
+            op_type,
+            NfiOpType::SingleErase | NfiOpType::MpEraseMid | NfiOpType::MpEraseLast
+        )
+    {
+        CmdSource::Ftl
+    } else {
+        CmdSource::Host
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NfiCommand {
     pub seq_id: u64,
@@ -92,6 +123,7 @@ pub struct NfiCommand {
     pub host_tag: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_id: Option<usize>,
+    pub cmd_source: CmdSource,
     pub op_type: NfiOpType,
     pub mp_group_id: u64,
     pub ch: u16,
@@ -251,6 +283,7 @@ impl NfiCmdGenerator {
             host_line,
             host_tag,
             segment_id,
+            cmd_source: classify_cmd_source(op_type, is_dummy),
             op_type,
             mp_group_id,
             ch,

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::SimConfig;
 use crate::error::{CoreError, Result};
 use crate::export::NfiExporter;
-use crate::nfi::cmd_gen::{NfiCommand, NfiOpType};
+use crate::nfi::cmd_gen::{CmdSource, NfiCommand, NfiOpType};
 
 const MAX_PENDING_LOOKAHEAD: usize = 2048;
 
@@ -210,6 +210,14 @@ pub struct DieFcStats {
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
+pub struct SourceFcStats {
+    pub issued_cmds: u64,
+    pub stall_count: u64,
+    pub wait_us: f64,
+    pub sum_array_busy_us: f64,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct FlowControlStats {
     pub enabled: bool,
     pub timing_corner: String,
@@ -234,6 +242,8 @@ pub struct FlowControlStats {
     pub total_wait_us: f64,
     pub max_wait_us: f64,
     pub bypassed_groups: u64,
+    pub host: SourceFcStats,
+    pub ftl: SourceFcStats,
     pub per_channel: Vec<ChannelFcStats>,
     pub per_die: Vec<DieFcStats>,
 }
@@ -273,6 +283,7 @@ impl Ord for CompletionEvent {
 struct PendingGroup {
     ch: usize,
     die_idx: usize,
+    source: CmdSource,
     arrival_us: f64,
     op_busy_us: f64,
     bus_xfer_us: f64,
@@ -351,6 +362,8 @@ pub struct FlowControlExporter<E: NfiExporter> {
     max_wait_us: f64,
     bypassed_groups: u64,
     sum_array_busy_us: f64,
+    host_fc: SourceFcStats,
+    ftl_fc: SourceFcStats,
 }
 
 impl<E: NfiExporter> FlowControlExporter<E> {
@@ -415,6 +428,8 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             max_wait_us: 0.0,
             bypassed_groups: 0,
             sum_array_busy_us: 0.0,
+            host_fc: SourceFcStats::default(),
+            ftl_fc: SourceFcStats::default(),
         }
     }
 
@@ -501,13 +516,23 @@ impl<E: NfiExporter> FlowControlExporter<E> {
                 return Some(idx);
             }
             if g_block && !self.pending[idx].saw_global_stall {
+                let src = self.pending[idx].source;
                 self.pending[idx].saw_global_stall = true;
                 self.global_stall_count += 1;
+                match src {
+                    CmdSource::Host => self.host_fc.stall_count += 1,
+                    CmdSource::Ftl => self.ftl_fc.stall_count += 1,
+                }
             }
             if d_block && !self.pending[idx].saw_die_stall {
+                let src = self.pending[idx].source;
                 self.pending[idx].saw_die_stall = true;
                 self.die_stall_count += 1;
                 self.die_stats[die_idx].stall_count += 1;
+                match src {
+                    CmdSource::Host => self.host_fc.stall_count += 1,
+                    CmdSource::Ftl => self.ftl_fc.stall_count += 1,
+                }
             }
             blocked_dies.push(die_idx);
             if g_block {
@@ -535,6 +560,16 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         self.total_wait_us += wait_us;
         self.max_wait_us = self.max_wait_us.max(wait_us);
         self.sum_array_busy_us += group.op_busy_us;
+        match group.source {
+            CmdSource::Host => {
+                self.host_fc.wait_us += wait_us;
+                self.host_fc.sum_array_busy_us += group.op_busy_us;
+            }
+            CmdSource::Ftl => {
+                self.ftl_fc.wait_us += wait_us;
+                self.ftl_fc.sum_array_busy_us += group.op_busy_us;
+            }
+        }
 
         self.global_inflight += slots;
         self.peak_global_inflight = self.peak_global_inflight.max(self.global_inflight);
@@ -561,6 +596,10 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         });
 
         for mut cmd in group.cmds {
+            match cmd.cmd_source {
+                CmdSource::Host => self.host_fc.issued_cmds += 1,
+                CmdSource::Ftl => self.ftl_fc.issued_cmds += 1,
+            }
             cmd.issue_us = Some(bus_start);
             cmd.done_us = Some(done_us);
             cmd.fc_wait_us = Some(wait_us);
@@ -689,6 +728,8 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             total_wait_us: self.total_wait_us,
             max_wait_us: self.max_wait_us,
             bypassed_groups: self.bypassed_groups,
+            host: self.host_fc.clone(),
+            ftl: self.ftl_fc.clone(),
             per_channel,
             per_die,
         }
@@ -748,9 +789,15 @@ impl<E: NfiExporter> NfiExporter for FlowControlExporter<E> {
 
         let ch = cmd.ch as usize;
         let die_idx = self.die_index(cmd.ch, cmd.ce, cmd.die);
+        let source = if cmds.iter().any(|c| c.cmd_source == CmdSource::Host) {
+            CmdSource::Host
+        } else {
+            CmdSource::Ftl
+        };
         let group = PendingGroup {
             ch,
             die_idx,
+            source,
             arrival_us: self.cur_arrival_us,
             op_busy_us,
             bus_xfer_us,
@@ -770,9 +817,15 @@ impl<E: NfiExporter> NfiExporter for FlowControlExporter<E> {
                 if let Some(first) = cmds.first() {
                     let ch = first.ch as usize;
                     let die_idx = self.die_index(first.ch, first.ce, first.die);
+                    let source = if cmds.iter().any(|c| c.cmd_source == CmdSource::Host) {
+                        CmdSource::Host
+                    } else {
+                        CmdSource::Ftl
+                    };
                     self.pending.push_back(PendingGroup {
                         ch,
                         die_idx,
+                        source,
                         arrival_us: self.cur_arrival_us,
                         op_busy_us: 0.0,
                         bus_xfer_us: 0.0,
