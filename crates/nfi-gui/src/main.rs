@@ -581,22 +581,6 @@ end try"#
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_picked_path;
-
-    #[test]
-    fn test_parse_picked_path_ignores_warning_noise() {
-        let noisy = "[WARNING] Ignore caches\nSome stray notice\n@@NFI_PATH@@C:\\data\\ufs trace.txt\r\n";
-        assert_eq!(
-            parse_picked_path(noisy),
-            Some("C:\\data\\ufs trace.txt".to_string())
-        );
-        assert_eq!(parse_picked_path("[WARNING] Ignore caches\n"), None);
-        assert_eq!(parse_picked_path("@@NFI_PATH@@   \n"), None);
-    }
-}
-
 fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
     let cfg = SimConfig::from_toml_str(&req.profile_toml)
         .context("invalid TOML profile configuration")?;
@@ -823,4 +807,20 @@ fn content_type(val: &str) -> Header {
 
 fn header(name: &str, val: &str) -> Header {
     Header::from_bytes(name.as_bytes(), val.as_bytes()).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_picked_path;
+
+    #[test]
+    fn test_parse_picked_path_ignores_warning_noise() {
+        let noisy = "[WARNING] Ignore caches\nSome stray notice\n@@NFI_PATH@@C:\\data\\ufs trace.txt\r\n";
+        assert_eq!(
+            parse_picked_path(noisy),
+            Some("C:\\data\\ufs trace.txt".to_string())
+        );
+        assert_eq!(parse_picked_path("[WARNING] Ignore caches\n"), None);
+        assert_eq!(parse_picked_path("@@NFI_PATH@@   \n"), None);
+    }
 }
