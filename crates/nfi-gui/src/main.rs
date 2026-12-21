@@ -448,61 +448,152 @@ fn save_profile(root_dir: &Path, req: &SaveProfileReq) -> Result<PathBuf> {
     Ok(target)
 }
 
+fn parse_picked_path(raw: &str) -> Option<String> {
+    const SENTINEL: &str = "@@NFI_PATH@@";
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed.strip_prefix(SENTINEL).map(str::trim)
+        })
+        .rfind(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn pick_native_file(kind: &str) -> Result<Option<String>> {
     #[cfg(target_os = "macos")]
     {
         let script = match kind {
             "output_csv" => {
-                r#"POSIX path of (choose file name with prompt "Choose output NFI CSV path" default name "out_nfi_cmds.csv")"#
+                r#"activate
+try
+  return "@@NFI_PATH@@" & POSIX path of (choose file name with prompt "Choose output NFI CSV path" default name "out_nfi_cmds.csv")
+end try"#
             }
             "output_stats" => {
-                r#"POSIX path of (choose file name with prompt "Choose output stats JSON path" default name "out_stats.json")"#
+                r#"activate
+try
+  return "@@NFI_PATH@@" & POSIX path of (choose file name with prompt "Choose output stats JSON path" default name "out_stats.json")
+end try"#
             }
-            _ => r#"POSIX path of (choose file with prompt "Select UFS Host Trace (CSV/TXT)")"#,
+            _ => {
+                r#"activate
+try
+  return "@@NFI_PATH@@" & POSIX path of (choose file with prompt "Select UFS Host Trace (CSV/TXT)")
+end try"#
+            }
         };
         let out = Command::new("osascript").args(["-e", script]).output()?;
         if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if path.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(path))
-            }
+            Ok(parse_picked_path(&String::from_utf8_lossy(&out.stdout)))
         } else {
             Ok(None)
         }
     }
     #[cfg(target_os = "windows")]
     {
-        let script = match kind {
+        use std::os::windows::process::CommandExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "nfi_pick_{}_{}.tmp",
+            std::process::id(),
+            nanos
+        ));
+
+        let dialog_setup = match kind {
             "output_csv" => {
-                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.SaveFileDialog; $d.Title='Choose output NFI CSV path'; $d.Filter='CSV files (*.csv)|*.csv|All files (*.*)|*.*'; $d.FileName='out_nfi_cmds.csv'; if($d.ShowDialog() -eq 'OK'){Write-Output $d.FileName}"
+                "$d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = 'Choose output NFI CSV path'; $d.Filter = 'CSV files (*.csv)|*.csv|All files (*.*)|*.*'; $d.FileName = 'out_nfi_cmds.csv';"
             }
             "output_stats" => {
-                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.SaveFileDialog; $d.Title='Choose output stats JSON path'; $d.Filter='JSON files (*.json)|*.json|All files (*.*)|*.*'; $d.FileName='out_stats.json'; if($d.ShowDialog() -eq 'OK'){Write-Output $d.FileName}"
+                "$d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = 'Choose output stats JSON path'; $d.Filter = 'JSON files (*.json)|*.json|All files (*.*)|*.*'; $d.FileName = 'out_stats.json';"
             }
             _ => {
-                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title='Select UFS Host Trace (CSV/TXT)'; $d.Filter='Trace files (*.csv;*.txt;*.log)|*.csv;*.txt;*.log|All files (*.*)|*.*'; if($d.ShowDialog() -eq 'OK'){Write-Output $d.FileName}"
+                "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select UFS Host Trace (CSV/TXT)'; $d.Filter = 'Trace files (*.csv;*.txt;*.log)|*.csv;*.txt;*.log|All files (*.*)|*.*';"
             }
         };
+
+        // Use a hidden TopMost owner Form so the dialog always opens IN FRONT of the browser,
+        // and write the selected path to a UTF-8 temp file so stdout warnings (e.g. "[WARNING] Ignore caches")
+        // can never corrupt the returned file path.
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             [System.Windows.Forms.Application]::EnableVisualStyles(); \
+             $owner = New-Object System.Windows.Forms.Form; \
+             $owner.TopMost = $true; \
+             $owner.StartPosition = 'CenterScreen'; \
+             $owner.FormBorderStyle = 'None'; \
+             $owner.Size = New-Object System.Drawing.Size(1,1); \
+             $owner.Opacity = 0; \
+             $owner.ShowInTaskbar = $false; \
+             $owner.Show(); $owner.BringToFront(); $owner.Activate(); \
+             {dialog_setup} \
+             try {{ \
+               if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+                 [System.IO.File]::WriteAllText($env:NFI_PICK_OUT, $d.FileName, [System.Text.UTF8Encoding]::new($false)); \
+               }} \
+             }} finally {{ \
+               $d.Dispose(); $owner.Close(); $owner.Dispose(); \
+             }}"
+        );
+
         let out = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()?;
-        if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if path.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(path))
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .env("NFI_PICK_OUT", &tmp_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        let result = match out {
+            Ok(o) if o.status.success() => match fs::read_to_string(&tmp_path) {
+                Ok(content) => {
+                    let trimmed = content.trim().trim_start_matches('\u{feff}').to_string();
+                    if trimmed.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(trimmed))
+                    }
+                }
+                Err(_) => Ok(None),
+            },
+            Ok(o) => {
+                // Fallback: if temp file wasn't written and stdout had anything unexpected, treat as cancel/error
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(anyhow::anyhow!("file dialog failed: {stderr}"))
+                }
             }
-        } else {
-            Ok(None)
-        }
+            Err(e) => Err(e.into()),
+        };
+
+        let _ = fs::remove_file(&tmp_path);
+        result
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = kind;
         anyhow::bail!("native file picker is currently implemented for macOS and Windows; please enter the file path directly")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_picked_path;
+
+    #[test]
+    fn test_parse_picked_path_ignores_warning_noise() {
+        let noisy = "[WARNING] Ignore caches\nSome stray notice\n@@NFI_PATH@@C:\\data\\ufs trace.txt\r\n";
+        assert_eq!(
+            parse_picked_path(noisy),
+            Some("C:\\data\\ufs trace.txt".to_string())
+        );
+        assert_eq!(parse_picked_path("[WARNING] Ignore caches\n"), None);
+        assert_eq!(parse_picked_path("@@NFI_PATH@@   \n"), None);
     }
 }
 

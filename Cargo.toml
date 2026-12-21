@@ -3,6 +3,6 @@ members = ["crates/nfi-core", "crates/nfi-cli", "crates/nfi-gui"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "MIT"

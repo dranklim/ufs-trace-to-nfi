@@ -405,7 +405,7 @@
       <label>本地 Trace 路径（零拷贝流式读取）</label>
       <div class="row">
         <input type="text" id="tracePath" placeholder="/path/to/ufs-host-trace.txt" />
-        <button class="btn auto" onclick="pickFile('input')">浏览...</button>
+        <button class="btn auto" onclick="pickFile('input', this)">浏览...</button>
       </div>
       <div class="chip-list" id="sampleChips"></div>
       <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
@@ -441,14 +441,14 @@
         <label>输出 NFI CSV 路径</label>
         <div class="row">
           <input type="text" id="outputCsvPath" placeholder="samples/out_nfi_cmds.csv" />
-          <button class="btn auto" onclick="pickFile('output_csv')">另存为</button>
+          <button class="btn auto" onclick="pickFile('output_csv', this)">另存为</button>
         </div>
       </div>
       <div style="margin-bottom:8px;">
         <label>输出 stats.json 路径（可选，留空仅在浏览器导出）</label>
         <div class="row">
           <input type="text" id="statsJsonPath" placeholder="留空则不额外落盘" />
-          <button class="btn auto" onclick="pickFile('output_stats')">另存为</button>
+          <button class="btn auto" onclick="pickFile('output_stats', this)">另存为</button>
         </div>
       </div>
       <button class="btn btn-primary btn-run" id="btnRun" onclick="runSimulation()">开始转换与分析</button>
@@ -753,23 +753,39 @@ function toggleOutputPath() {
   document.getElementById('csvOutWrap').style.display = mode === 'csv' ? 'block' : 'none';
 }
 
-async function pickFile(kind) {
-  const res = await fetch('/api/pick-file', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ kind }),
-  });
-  const data = await res.json();
-  if (data.ok && data.path) {
-    if (kind === 'input') {
-      STATE.uploadedText = null;
-      STATE.uploadedName = null;
-      document.getElementById('uploadedLabel').style.display = 'none';
-      document.getElementById('tracePath').value = data.path;
-    } else if (kind === 'output_csv') {
-      document.getElementById('outputCsvPath').value = data.path;
-    } else if (kind === 'output_stats') {
-      document.getElementById('statsJsonPath').value = data.path;
+async function pickFile(kind, btn) {
+  const origLabel = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '选择中...';
+  }
+  try {
+    const res = await fetch('/api/pick-file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind }),
+    });
+    const data = await res.json();
+    if (data.ok && data.path) {
+      if (kind === 'input') {
+        STATE.uploadedText = null;
+        STATE.uploadedName = null;
+        document.getElementById('uploadedLabel').style.display = 'none';
+        document.getElementById('tracePath').value = data.path;
+      } else if (kind === 'output_csv') {
+        document.getElementById('outputCsvPath').value = data.path;
+      } else if (kind === 'output_stats') {
+        document.getElementById('statsJsonPath').value = data.path;
+      }
+    } else if (!data.canceled && data.error) {
+      setStatus(`✗ 文件选择失败: ${data.error}`, 'err');
+    }
+  } catch (err) {
+    setStatus(`✗ 打开文件选择框失败: ${err.message || err}`, 'err');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origLabel;
     }
   }
 }
