@@ -7,8 +7,27 @@ use crate::nfi::cmd_gen::NfiCommand;
 /// Pluggable backend stimulus exporter interface.
 /// Implement this trait to emit custom RTL / simulator / hardware tester formats.
 pub trait NfiExporter {
+    /// Optionally notify the exporter of the current host command arrival timestamp (microseconds).
+    #[inline]
+    fn set_arrival_time_us(&mut self, _us: f64) {}
     fn write_cmd(&mut self, cmd: &NfiCommand) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
+}
+
+impl<E: NfiExporter + ?Sized> NfiExporter for &mut E {
+    #[inline]
+    fn set_arrival_time_us(&mut self, us: f64) {
+        (**self).set_arrival_time_us(us);
+    }
+
+    #[inline]
+    fn write_cmd(&mut self, cmd: &NfiCommand) -> Result<()> {
+        (**self).write_cmd(cmd)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        (**self).finish()
+    }
 }
 
 /// In-memory collector useful for unit tests and GUI preview windows.
@@ -66,6 +85,11 @@ impl<E: NfiExporter> PreviewTeeExporter<E> {
 }
 
 impl<E: NfiExporter> NfiExporter for PreviewTeeExporter<E> {
+    #[inline]
+    fn set_arrival_time_us(&mut self, us: f64) {
+        self.inner.set_arrival_time_us(us);
+    }
+
     #[inline]
     fn write_cmd(&mut self, cmd: &NfiCommand) -> Result<()> {
         if self.preview.len() < self.limit {

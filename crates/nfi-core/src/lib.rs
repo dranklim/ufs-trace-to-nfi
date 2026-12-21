@@ -2,6 +2,7 @@ pub mod config;
 pub mod error;
 pub mod export;
 pub mod fe;
+pub mod flow_control;
 pub mod ftl;
 pub mod nfi;
 pub mod parser;
@@ -19,6 +20,7 @@ use export::csv_exporter::CsvExporter;
 use export::split_csv_exporter::SplitCsvExporter;
 use export::NfiExporter;
 use fe::Frontend;
+use flow_control::FlowControlExporter;
 use ftl::engine::FtlEngine;
 use parser::{HostEvent, TraceParser};
 use segment::SegmentTracker;
@@ -77,49 +79,99 @@ pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnap
     let mut ftl = FtlEngine::new(cfg.clone())?;
     let mut stats = SimStats::new(cfg);
     let mut seg_tracker = SegmentTracker::new(cfg);
+    let time_unit = cfg.trace.segmentation.time_unit;
 
-    while let Some(event) = parser.next_event()? {
-        stats.host.total_events += 1;
-        match &event {
-            HostEvent::Filtered {
-                opcode, command, ..
-            } => {
-                stats.record_filtered(opcode, command);
-            }
-            HostEvent::SkippedUnmatched => {
-                stats.host.skipped_unmatched_cmds += 1;
-            }
-            HostEvent::MalformedIo { .. } => {
-                stats.host.malformed_io_cmds += 1;
-            }
-            _ => {
-                if let Some(req) = fe.translate(&event) {
-                    let send_time = match &req {
-                        fe::FeRequest::Read { send_time, .. }
-                        | fe::FeRequest::Write { send_time, .. }
-                        | fe::FeRequest::Unmap { send_time, .. }
-                        | fe::FeRequest::SyncCache { send_time, .. } => *send_time,
-                    };
-                    let seg_id = seg_tracker.assign_data_cmd(send_time);
-                    if let Some(ss) = seg_tracker.stats_mut(seg_id) {
-                        ss.host.total_events += 1;
+    if cfg.nfi.flow_control.enabled {
+        let mut fc_exp = FlowControlExporter::new(exporter, cfg);
+        while let Some(event) = parser.next_event()? {
+            stats.host.total_events += 1;
+            match &event {
+                HostEvent::Filtered {
+                    opcode, command, ..
+                } => {
+                    stats.record_filtered(opcode, command);
+                }
+                HostEvent::SkippedUnmatched => {
+                    stats.host.skipped_unmatched_cmds += 1;
+                }
+                HostEvent::MalformedIo { .. } => {
+                    stats.host.malformed_io_cmds += 1;
+                }
+                _ => {
+                    if let Some(req) = fe.translate(&event) {
+                        let send_time = match &req {
+                            fe::FeRequest::Read { send_time, .. }
+                            | fe::FeRequest::Write { send_time, .. }
+                            | fe::FeRequest::Unmap { send_time, .. }
+                            | fe::FeRequest::SyncCache { send_time, .. } => *send_time,
+                        };
+                        if let Some(raw_t) = send_time {
+                            fc_exp.set_arrival_time_us(time_unit.to_ms(raw_t) * 1000.0);
+                        }
+                        let seg_id = seg_tracker.assign_data_cmd(send_time);
+                        if let Some(ss) = seg_tracker.stats_mut(seg_id) {
+                            ss.host.total_events += 1;
+                        }
+                        ftl.process_request(&req, seg_id, &mut fc_exp, &mut stats, &mut seg_tracker)?;
                     }
-                    ftl.process_request(&req, seg_id, exporter, &mut stats, &mut seg_tracker)?;
                 }
             }
+            if stats.host.total_events.is_multiple_of(PROGRESS_INTERVAL) {
+                on_progress(ProgressSnapshot {
+                    host_events: stats.host.total_events,
+                    nfi_cmds: stats.nfi.total_cmds,
+                    bytes_read: bytes_counter.get(),
+                    total_bytes,
+                });
+            }
         }
-        if stats.host.total_events.is_multiple_of(PROGRESS_INTERVAL) {
-            on_progress(ProgressSnapshot {
-                host_events: stats.host.total_events,
-                nfi_cmds: stats.nfi.total_cmds,
-                bytes_read: bytes_counter.get(),
-                total_bytes,
-            });
+        ftl.finish(&mut fc_exp, &mut stats, &mut seg_tracker)?;
+        fc_exp.finish()?;
+        stats.flow_control = Some(fc_exp.finalize_stats());
+    } else {
+        while let Some(event) = parser.next_event()? {
+            stats.host.total_events += 1;
+            match &event {
+                HostEvent::Filtered {
+                    opcode, command, ..
+                } => {
+                    stats.record_filtered(opcode, command);
+                }
+                HostEvent::SkippedUnmatched => {
+                    stats.host.skipped_unmatched_cmds += 1;
+                }
+                HostEvent::MalformedIo { .. } => {
+                    stats.host.malformed_io_cmds += 1;
+                }
+                _ => {
+                    if let Some(req) = fe.translate(&event) {
+                        let send_time = match &req {
+                            fe::FeRequest::Read { send_time, .. }
+                            | fe::FeRequest::Write { send_time, .. }
+                            | fe::FeRequest::Unmap { send_time, .. }
+                            | fe::FeRequest::SyncCache { send_time, .. } => *send_time,
+                        };
+                        let seg_id = seg_tracker.assign_data_cmd(send_time);
+                        if let Some(ss) = seg_tracker.stats_mut(seg_id) {
+                            ss.host.total_events += 1;
+                        }
+                        ftl.process_request(&req, seg_id, exporter, &mut stats, &mut seg_tracker)?;
+                    }
+                }
+            }
+            if stats.host.total_events.is_multiple_of(PROGRESS_INTERVAL) {
+                on_progress(ProgressSnapshot {
+                    host_events: stats.host.total_events,
+                    nfi_cmds: stats.nfi.total_cmds,
+                    bytes_read: bytes_counter.get(),
+                    total_bytes,
+                });
+            }
         }
+        ftl.finish(exporter, &mut stats, &mut seg_tracker)?;
+        exporter.finish()?;
     }
 
-    ftl.finish(exporter, &mut stats, &mut seg_tracker)?;
-    exporter.finish()?;
     stats.finalize();
     if seg_tracker.is_enabled() {
         stats.segments = seg_tracker.finalize();
@@ -141,11 +193,12 @@ pub fn run_file_to_csv(
 ) -> Result<SimStats> {
     let file = std::fs::File::open(trace_path)?;
     let reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    let include_fc = cfg.nfi.flow_control.enabled;
     if cfg.trace.segmentation.split_csv_files && cfg.trace.segmentation.mode != segment::SplitMode::None {
-        let mut exporter = SplitCsvExporter::create(output_csv_path, true)?;
+        let mut exporter = SplitCsvExporter::create_with_fc(output_csv_path, true, include_fc)?;
         run_pipeline(cfg, reader, &mut exporter)
     } else {
-        let mut exporter = CsvExporter::create(output_csv_path)?;
+        let mut exporter = CsvExporter::create_with_fc(output_csv_path, include_fc)?;
         run_pipeline(cfg, reader, &mut exporter)
     }
 }
@@ -781,5 +834,116 @@ send_line_index,send_time,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
         assert_eq!(exporter.commands[0].segment_id, Some(0));
         assert_eq!(exporter.commands[1].segment_id, None);
         assert_eq!(exporter.commands[2].segment_id, Some(1));
+    }
+
+    #[test]
+    fn test_flow_control_die_cap_mp_write_and_timing_corners() {
+        // Test typical corner (tR=22, tPROG=335, tBERS=7000) vs max corner (tR=23, tPROG=700, tBERS=16000)
+        // with max_global_cmds=256 and max_die_cmds=18 (exact size of one 6-plane TLC MP write group).
+        let trace = "\
+send_line_index,send_time,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,10.000000,1,0x04,0x2a,WRITE (10),0,294912,72
+2,10.000000,2,0x04,0x28,READ (10),1000,524288,128
+";
+        let mut cfg_typ = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg_typ.nfi.flow_control.enabled = true;
+        cfg_typ.nfi.flow_control.max_global_cmds = 256;
+        cfg_typ.nfi.flow_control.max_die_cmds = 18;
+        cfg_typ.nfi.flow_control.timing_corner = flow_control::TimingCorner::Typical;
+
+        let mut exp_typ = VecExporter::default();
+        let stats_typ = run_pipeline(&cfg_typ, trace.as_bytes(), &mut exp_typ).unwrap();
+        let fc_typ = stats_typ.flow_control.as_ref().unwrap();
+        assert_eq!(fc_typ.t_r_us, 22.0);
+        assert_eq!(fc_typ.t_prog_us, 335.0);
+        assert_eq!(fc_typ.t_bers_us, 7000.0);
+        assert!(fc_typ.peak_global_inflight <= 256);
+        // Erase (6) + MP Prog (18) + Read (33) -> must complete with zero deadlock and parallel overlap
+        assert_eq!(exp_typ.commands.len(), stats_typ.nfi.total_cmds as usize);
+        assert!(fc_typ.hidden_busy_us > 0.0, "expected same-CH/cross-CH interleave hiding");
+        assert!(fc_typ.effective_parallelism > 1.0);
+        // Die 0 received Erase (6) + MP Prog (18) = 24 slots > max_die_cmds(18) -> must stall until Erase finishes at 7000us!
+        assert!(fc_typ.die_stall_count > 0, "expected die stall when 18-row prog follows 6-row erase");
+        assert!(fc_typ.max_wait_us >= 7000.0);
+        // Verify MP write commands all share the same done_us = issue_us + 335us
+        let prog_cmds: Vec<_> = exp_typ
+            .commands
+            .iter()
+            .filter(|c| c.op_type.as_str().starts_with("MP_PROG"))
+            .collect();
+        assert_eq!(prog_cmds.len(), 18);
+        let p0 = prog_cmds[0];
+        for p in &prog_cmds {
+            assert_eq!(p.issue_us, p0.issue_us);
+            assert_eq!(p.done_us, p0.done_us);
+            assert!((p.done_us.unwrap() - p.issue_us.unwrap() - 335.0).abs() < 1e-6);
+        }
+
+        // Max corner must scale tPROG to 700us and tBERS to 16000us
+        let mut cfg_max = cfg_typ.clone();
+        cfg_max.nfi.flow_control.timing_corner = flow_control::TimingCorner::Max;
+        let mut exp_max = VecExporter::default();
+        let stats_max = run_pipeline(&cfg_max, trace.as_bytes(), &mut exp_max).unwrap();
+        let fc_max = stats_max.flow_control.as_ref().unwrap();
+        assert_eq!(fc_max.t_r_us, 23.0);
+        assert_eq!(fc_max.t_prog_us, 700.0);
+        assert_eq!(fc_max.t_bers_us, 16000.0);
+        assert!(fc_max.max_wait_us >= 16000.0);
+    }
+
+    #[test]
+    fn test_flow_control_2ch_parallel_and_configurable_timings() {
+        // Two channels (CH0, CH1) issuing independent AIPR reads simultaneously must hide latency across CHs.
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.nfi.flow_control.enabled = true;
+        cfg.nfi.flow_control.max_global_cmds = 512;
+        cfg.nfi.flow_control.max_die_cmds = 18;
+        cfg.nfi.flow_control.t_r_typ_us = 30.0; // custom configurable tR
+        cfg.nfi.flow_control.bus_xfer_read_us = 2.0;
+
+        let trace = "\
+send_line_index,send_time,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,1.000000,1,0x04,0x28,READ (10),0,524288,128
+";
+        let mut exp = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exp).unwrap();
+        let fc = stats.flow_control.as_ref().unwrap();
+        assert_eq!(fc.max_global_cmds, 512);
+        assert_eq!(fc.t_r_us, 30.0);
+        assert_eq!(fc.per_channel.len(), 2);
+        assert!(fc.per_channel[0].issued_cmds > 0 && fc.per_channel[1].issued_cmds > 0);
+        // Both channels must start their very first command at t=0.0 us in parallel!
+        let ch0_first = exp.commands.iter().find(|c| c.ch == 0).unwrap().issue_us.unwrap();
+        let ch1_first = exp.commands.iter().find(|c| c.ch == 1).unwrap().issue_us.unwrap();
+        assert_eq!(ch0_first, 0.0);
+        assert_eq!(ch1_first, 0.0);
+        assert!(fc.effective_parallelism > 2.0);
+    }
+
+    #[test]
+    fn test_flow_control_csv_columns_and_custom_die_cap_no_deadlock() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.nfi.flow_control.enabled = true;
+        // Intentionally smaller than 18-row MP write group to verify deadlock-free admission guard.
+        cfg.nfi.flow_control.max_die_cmds = 10;
+        cfg.ftl.erase_on_new_block = false;
+
+        let trace = "\
+send_line_index,send_time,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,5.000000,1,0x04,0x2a,WRITE (10),0,294912,72
+2,5.001000,2,0x04,0x28,READ (10),0,4096,1
+";
+        let mut buf = Vec::new();
+        {
+            let mut csv_exp = export::csv_exporter::CsvExporter::new_with_fc(&mut buf, true).unwrap();
+            let stats = run_pipeline(&cfg, trace.as_bytes(), &mut csv_exp).unwrap();
+            assert_eq!(stats.nfi.total_cmds, 19);
+        }
+        let text = String::from_utf8(buf).unwrap();
+        let mut lines = text.lines();
+        let header = lines.next().unwrap();
+        assert!(header.ends_with(",segment_id,issue_us,done_us,fc_wait_us"));
+        assert_eq!(header.split(',').count(), 24);
+        assert_eq!(lines.count(), 19);
     }
 }

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::config::SimConfig;
+use crate::flow_control::FlowControlStats;
 use crate::nfi::cmd_gen::{NfiCommand, NfiOpCategory, NfiOpType};
 use crate::segment::SegmentSummary;
 
@@ -184,6 +185,9 @@ pub struct SimStats {
     /// Per-segment independent analysis when `trace.segmentation.mode != none`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<SegmentSummary>,
+    /// Flow-control & busy/idle window statistics when `nfi.flow_control.enabled == true`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_control: Option<FlowControlStats>,
 }
 
 impl SimStats {
@@ -219,6 +223,7 @@ impl SimStats {
             ftl: FtlStats::default(),
             nfi: NfiStats::default(),
             segments: Vec::new(),
+            flow_control: None,
         }
     }
 
@@ -536,6 +541,44 @@ impl SimStats {
                 "  - {:<12}: total={} (R={}, P={}, E={})\n",
                 die, load.total_ops, load.read_ops, load.prog_ops, load.erase_ops
             ));
+        }
+        if let Some(ref fc) = self.flow_control {
+            out.push_str(&format!(
+                "Flow Control ({}, global_cap={}, die_cap={}, tR={}us, tPROG={}us, tBERS={}us):\n",
+                fc.timing_corner,
+                fc.max_global_cmds,
+                fc.max_die_cmds,
+                fc.t_r_us,
+                fc.t_prog_us,
+                fc.t_bers_us,
+            ));
+            out.push_str(&format!(
+                "  - wall={:.2} ms, active_busy={:.2} ms, sum_busy={:.2} ms, hidden={:.2} ms, parallelism={:.2}x\n",
+                fc.wall_duration_us / 1000.0,
+                fc.active_busy_span_us / 1000.0,
+                fc.sum_array_busy_us / 1000.0,
+                fc.hidden_busy_us / 1000.0,
+                fc.effective_parallelism,
+            ));
+            out.push_str(&format!(
+                "  - peak_global={}/{}, global_stalls={}, die_stalls={}, bypassed_groups={}, max_wait={:.1} us\n",
+                fc.peak_global_inflight,
+                fc.max_global_cmds,
+                fc.global_stall_count,
+                fc.die_stall_count,
+                fc.bypassed_groups,
+                fc.max_wait_us,
+            ));
+            for ch in &fc.per_channel {
+                out.push_str(&format!(
+                    "  - CH{}: cmds={}, active={:.2} ms, hidden={:.2} ms, parallelism={:.2}x\n",
+                    ch.ch,
+                    ch.issued_cmds,
+                    ch.active_span_us / 1000.0,
+                    ch.hidden_busy_us / 1000.0,
+                    ch.avg_parallelism,
+                ));
+            }
         }
         if !self.segments.is_empty() {
             out.push_str(&format!("Time Segments ({}):\n", self.segments.len()));

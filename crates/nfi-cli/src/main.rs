@@ -5,6 +5,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
 use nfi_core::config::SimConfig;
+use nfi_core::flow_control::TimingCorner;
 use nfi_core::segment::{parse_manual_ranges_str, SplitMode, TimeUnit};
 use nfi_core::{run_file_stats_only, run_file_to_csv};
 
@@ -48,6 +49,21 @@ impl From<CliTimeUnit> for TimeUnit {
             CliTimeUnit::Ms => TimeUnit::Milliseconds,
             CliTimeUnit::Us => TimeUnit::Microseconds,
             CliTimeUnit::Ns => TimeUnit::Nanoseconds,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliTimingCorner {
+    Typical,
+    Max,
+}
+
+impl From<CliTimingCorner> for TimingCorner {
+    fn from(c: CliTimingCorner) -> Self {
+        match c {
+            CliTimingCorner::Typical => TimingCorner::Typical,
+            CliTimingCorner::Max => TimingCorner::Max,
         }
     }
 }
@@ -98,6 +114,42 @@ struct Cli {
     /// Also export individual per-segment CSV files (<stem>_seg_000.csv, ...)
     #[arg(long)]
     split_export_csv: bool,
+
+    /// Enable NFI active flow-control & busy/idle window scheduler
+    #[arg(long)]
+    fc_enable: bool,
+
+    /// Global in-flight NFI command limit across all Dies (e.g. 256 or 512)
+    #[arg(long)]
+    fc_global_cap: Option<usize>,
+
+    /// Per-Die in-flight NFI command limit (default 18)
+    #[arg(long)]
+    fc_die_cap: Option<usize>,
+
+    /// Timing corner override (typical | max)
+    #[arg(long, value_enum)]
+    fc_corner: Option<CliTimingCorner>,
+
+    /// Override active TLC tR (us)
+    #[arg(long)]
+    fc_tr_us: Option<f64>,
+
+    /// Override active TLC tPROG (us)
+    #[arg(long)]
+    fc_tprog_us: Option<f64>,
+
+    /// Override active TLC tBERS (us)
+    #[arg(long)]
+    fc_tbers_us: Option<f64>,
+
+    /// Ignore host send_time and feed commands back-to-back from t=0
+    #[arg(long)]
+    fc_no_send_time: bool,
+
+    /// Disable bypassing a full Die (strict head-of-line blocking)
+    #[arg(long)]
+    fc_no_bypass: bool,
 }
 
 fn main() -> Result<()> {
@@ -134,6 +186,59 @@ fn main() -> Result<()> {
             .segmentation
             .validate()
             .context("invalid segmentation configuration")?;
+    }
+
+    let mut fc_overridden = false;
+    if cli.fc_enable {
+        cfg.nfi.flow_control.enabled = true;
+        fc_overridden = true;
+    }
+    if let Some(cap) = cli.fc_global_cap {
+        cfg.nfi.flow_control.max_global_cmds = cap;
+        fc_overridden = true;
+    }
+    if let Some(cap) = cli.fc_die_cap {
+        cfg.nfi.flow_control.max_die_cmds = cap;
+        fc_overridden = true;
+    }
+    if let Some(corner) = cli.fc_corner {
+        cfg.nfi.flow_control.timing_corner = corner.into();
+        fc_overridden = true;
+    }
+    if let Some(tr) = cli.fc_tr_us {
+        match cfg.nfi.flow_control.timing_corner {
+            TimingCorner::Typical => cfg.nfi.flow_control.t_r_typ_us = tr,
+            TimingCorner::Max => cfg.nfi.flow_control.t_r_max_us = tr,
+        }
+        fc_overridden = true;
+    }
+    if let Some(tp) = cli.fc_tprog_us {
+        match cfg.nfi.flow_control.timing_corner {
+            TimingCorner::Typical => cfg.nfi.flow_control.t_prog_typ_us = tp,
+            TimingCorner::Max => cfg.nfi.flow_control.t_prog_max_us = tp,
+        }
+        fc_overridden = true;
+    }
+    if let Some(tb) = cli.fc_tbers_us {
+        match cfg.nfi.flow_control.timing_corner {
+            TimingCorner::Typical => cfg.nfi.flow_control.t_bers_typ_us = tb,
+            TimingCorner::Max => cfg.nfi.flow_control.t_bers_max_us = tb,
+        }
+        fc_overridden = true;
+    }
+    if cli.fc_no_send_time {
+        cfg.nfi.flow_control.use_send_time = false;
+        fc_overridden = true;
+    }
+    if cli.fc_no_bypass {
+        cfg.nfi.flow_control.bypass_blocked_die = false;
+        fc_overridden = true;
+    }
+    if fc_overridden {
+        cfg.nfi
+            .flow_control
+            .validate()
+            .context("invalid flow control configuration")?;
     }
 
     let stats = match cli.format {

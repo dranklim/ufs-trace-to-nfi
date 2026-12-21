@@ -91,3 +91,25 @@ read_data_out               = "05E0"
 erase_single                = "60D0"
 erase_multiplane_mid        = "60D1"
 erase_multiplane_last       = "60D0"
+
+# 可选：NFI 主动流控与简版忙闲窗口调度（默认关闭，保持纯逻辑模式零开销）
+# 说明：
+# - 2 个 Channel 独立并行；同 CH 不同 Die 通过 Interleave 重叠隐藏 tR/tPROG/tBERS 忙碌时间
+# - 按命令行计槽位（每行占 1 槽），tPROG/tBERS 仅挂在组尾 8010/60D0 上，完成后整组释放
+# - 不考虑读写擦冲突与硬件优先读抢占
+[nfi.flow_control]
+enabled = false
+max_global_cmds = 256      # 全局在飞命令上限（常用 256 / 512）
+max_die_cmds = 18          # 单 Die 在飞命令上限（默认 18，可配）
+bypass_blocked_die = true  # 某 Die 满水线时绕过队头先发其他未满 Die（同 Die 内严格保序）
+timing_corner = "typical"  # "typical" | "max"
+t_r_typ_us = 22.0          # YMTC TLC tR 典型值 (us)
+t_r_max_us = 23.0          # YMTC TLC tR 最大值 (us)
+t_prog_typ_us = 335.0      # YMTC TLC tPROG 典型值 (us)
+t_prog_max_us = 700.0      # YMTC TLC tPROG 最大值 (us)
+t_bers_typ_us = 7000.0     # YMTC TLC tBERS 典型值 (7 ms = 7000 us)
+t_bers_max_us = 16000.0    # YMTC TLC tBERS 最大值 (16 ms = 16000 us)
+bus_xfer_read_us = 0.0     # 可选：单次读占用 CH 总线时间 (us)
+bus_xfer_prog_us = 0.0     # 可选：单组写占用 CH 总线时间 (us)
+bus_xfer_erase_us = 0.0    # 可选：单组擦占用 CH 总线时间 (us)
+use_send_time = true       # 按 Host Trace send_time 送入命令

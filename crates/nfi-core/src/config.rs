@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::flow_control::FlowControlConfig;
 use crate::segment::SegmentationConfig;
 
 pub const MAX_PAGE2WL_SEGMENTS: usize = 32;
@@ -296,6 +297,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NfiConfig {
     pub opcodes: OpcodeConfig,
+    #[serde(default)]
+    pub flow_control: FlowControlConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -365,6 +368,7 @@ impl SimConfig {
             ));
         }
         self.trace.segmentation.validate()?;
+        self.nfi.flow_control.validate()?;
 
         // Validate LUN keys parse cleanly and no two distinct LUNs share the exact same base offset
         let mut seen_luns = HashSet::new();

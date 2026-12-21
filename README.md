@@ -52,6 +52,17 @@ cargo run --release --bin nfi-sim -- \
   --time-unit s \
   --split-ranges "362.3~362.5, 363.7~364.0" \
   --split-export-csv
+
+# 启用 NFI 主动流控与忙闲窗口调度（默认全局 256 / 单 Die 18，YMTC TLC tR/tPROG/tBERS 可配）
+cargo run --release --bin nfi-sim -- \
+  --profile profiles/ymtc_x4_9070.toml \
+  --input samples/ufs-host-trace.txt \
+  --output samples/out_fc_cmds.csv \
+  --stats samples/out_fc_stats.json \
+  --fc-enable \
+  --fc-global-cap 256 \
+  --fc-die-cap 18 \
+  --fc-corner typical
 ```
 
 ### 3. 运行单元测试

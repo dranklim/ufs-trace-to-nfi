@@ -18,6 +18,7 @@ pub struct SplitCsvExporter {
     file_stem: String,
     extension: String,
     enabled: bool,
+    include_fc: bool,
     created_segments: HashSet<usize>,
     open_writers: HashMap<usize, BufWriter<File>>,
     open_order: VecDeque<usize>,
@@ -26,8 +27,16 @@ pub struct SplitCsvExporter {
 
 impl SplitCsvExporter {
     pub fn create(primary_path: impl AsRef<Path>, split_files: bool) -> Result<Self> {
+        Self::create_with_fc(primary_path, split_files, false)
+    }
+
+    pub fn create_with_fc(
+        primary_path: impl AsRef<Path>,
+        split_files: bool,
+        include_fc: bool,
+    ) -> Result<Self> {
         let p = primary_path.as_ref();
-        let primary = CsvExporter::create(p)?;
+        let primary = CsvExporter::create_with_fc(p, include_fc)?;
         let base_dir = p
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
@@ -50,6 +59,7 @@ impl SplitCsvExporter {
             file_stem,
             extension,
             enabled: split_files,
+            include_fc,
             created_segments: HashSet::new(),
             open_writers: HashMap::new(),
             open_order: VecDeque::new(),
@@ -81,14 +91,14 @@ impl SplitCsvExporter {
             };
             let mut writer = BufWriter::with_capacity(64 * 1024, file);
             if is_new {
-                write_csv_header(&mut writer)?;
+                write_csv_header(&mut writer, self.include_fc)?;
             }
             self.open_writers.insert(seg_id, writer);
             self.open_order.push_back(seg_id);
         }
 
         if let Some(w) = self.open_writers.get_mut(&seg_id) {
-            write_csv_row(w, cmd)?;
+            write_csv_row(w, cmd, self.include_fc)?;
         }
         Ok(())
     }

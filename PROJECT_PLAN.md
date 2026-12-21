@@ -281,6 +281,13 @@ erase_multiplane_last       = "60D0"
   3. **向后兼容导出**：主 CSV 末尾追加 `segment_id` 列；可选 `SplitCsvExporter`（有界句柄 LRU ≤ 32）同步拆分 `<stem>_seg_000.csv` 等独立文件；CLI 新增 `--split-mode` / `--time-unit` / `--split-gap-ms` / `--split-ranges` / `--split-export-csv`。
   4. **GUI 联动看板**：侧边栏新增「4. 时间分段分析 (send_time)」配置卡片，看板新增时间轴分布条、分段对比表与药丸切换器（`全局总览` / `Seg N`），一键联动 KPI、负载均衡、热力图、读特征、读大小分布、命令预览筛选及分片 CSV 下载。
 
+### Phase 3.6 — NFI 主动流控与简版忙闲窗口调度（`v0.3.0`）
+- **任务**：
+  1. 在 [flow_control.rs](crates/nfi-core/src/flow_control.rs) 新增可配置 `FlowControlExporter<E>`：支持全局在飞命令上限（默认 `256`，可配 `512`）与单 Die 在飞上限（默认 `18`），支持满 Die 绕过（同 Die 内严格 FIFO 保序）；不模拟读写擦冲突与硬件优先读抢占。
+  2. 支持 `typical | max` 双时序角与可配置 TLC `tR`（`22 / 23 us`）、`tPROG`（`335 / 700 us`）、`tBERS`（`7000 / 16000 us`）及可选各 Channel 总线传输耗时；2 个 Channel 独立并行，同 CH 不同 Die Interleave 重叠隐藏忙碌时间。
+  3. 按命令行计槽位（每条输出行占 1 槽），`tPROG / tBERS` 仅挂在组尾 `8010 / 60D0` 上，完成后整组释放；启用时 CSV 末尾追加 `issue_us,done_us,fc_wait_us` 三列（关闭时保持 21 列向后兼容）。
+  4. GUI 新增「5. NFI 流控与忙闲窗口」配置卡片、「NFI 流控与忙闲窗口分析」看板（全局水位、Die 阻塞/绕过、有效并行度与隐藏时间、CH 对比条、Per-Die 明细表）以及预览表时间列；CLI 新增 `--fc-*` 系列参数。
+
 ### Phase 4 — 超大 Trace 压测与扩展能力预留
 - **任务**：
   1. 千万级行 Trace 吞吐与内存基准测试及热点优化。

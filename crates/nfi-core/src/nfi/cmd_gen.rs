@@ -109,6 +109,12 @@ pub struct NfiCommand {
     pub glpa_count: u32,
     pub is_cold_read: bool,
     pub is_dummy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_us: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_us: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_wait_us: Option<f64>,
 }
 
 pub struct NfiCmdGenerator {
@@ -262,6 +268,9 @@ impl NfiCmdGenerator {
             glpa_count,
             is_cold_read,
             is_dummy,
+            issue_us: None,
+            done_us: None,
+            fc_wait_us: None,
         }
     }
 }

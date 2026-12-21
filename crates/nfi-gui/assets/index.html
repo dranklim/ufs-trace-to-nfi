@@ -622,6 +622,58 @@
         <label class="checkbox-row"><input type="checkbox" id="splitCsvFiles" /> 同时拆分导出每段独立 CSV（_seg_000.csv ...）</label>
       </div>
     </div>
+
+    <!-- 5. NFI Flow Control & Busy/Idle Window -->
+    <div class="card">
+      <div class="card-title">
+        <span>5. NFI 流控与忙闲窗口</span>
+        <span class="hint">2CH并行 · Die Interleave</span>
+      </div>
+      <label class="checkbox-row" style="margin-bottom:8px;">
+        <input type="checkbox" id="fcEnabled" onchange="toggleFcInputs()" /> 启用主动流控与忙闲窗口调度
+      </label>
+      <div id="fcWrap" style="display:none;">
+        <div class="grid-2" style="margin-bottom:8px;">
+          <div>
+            <label>全局在飞上限</label>
+            <input type="number" id="fcMaxGlobal" min="1" max="65536" value="256" />
+          </div>
+          <div>
+            <label>单 Die 在飞上限</label>
+            <input type="number" id="fcMaxDie" min="1" max="4096" value="18" />
+          </div>
+        </div>
+        <div style="margin-bottom:8px;">
+          <label>时序角 (Timing Corner)</label>
+          <select id="fcCorner">
+            <option value="typical" selected>典型值 (Typical)</option>
+            <option value="max">最大值 (Max / Worst)</option>
+          </select>
+        </div>
+        <div class="grid-2" style="margin-bottom:6px;">
+          <div><label>tR Typ (us)</label><input type="number" id="fcTrTyp" min="0" step="any" value="22" /></div>
+          <div><label>tR Max (us)</label><input type="number" id="fcTrMax" min="0" step="any" value="23" /></div>
+        </div>
+        <div class="grid-2" style="margin-bottom:6px;">
+          <div><label>tPROG Typ (us)</label><input type="number" id="fcTprogTyp" min="0" step="any" value="335" /></div>
+          <div><label>tPROG Max (us)</label><input type="number" id="fcTprogMax" min="0" step="any" value="700" /></div>
+        </div>
+        <div class="grid-2" style="margin-bottom:6px;">
+          <div><label>tBERS Typ (us)</label><input type="number" id="fcTbersTyp" min="0" step="any" value="7000" /></div>
+          <div><label>tBERS Max (us)</label><input type="number" id="fcTbersMax" min="0" step="any" value="16000" /></div>
+        </div>
+        <div class="grid-3" style="margin-bottom:8px;">
+          <div><label>CH总线 R(us)</label><input type="number" id="fcBusR" min="0" step="any" value="0" /></div>
+          <div><label>CH总线 P(us)</label><input type="number" id="fcBusP" min="0" step="any" value="0" /></div>
+          <div><label>CH总线 E(us)</label><input type="number" id="fcBusE" min="0" step="any" value="0" /></div>
+        </div>
+        <div class="grid-2">
+          <label class="checkbox-row"><input type="checkbox" id="fcBypass" checked /> 满 Die 绕过</label>
+          <label class="checkbox-row"><input type="checkbox" id="fcUseSendTime" checked /> 按 send_time</label>
+        </div>
+        <div style="font-size:10.5px;color:var(--muted);margin-top:5px;">按命令行计槽位，tPROG/tBERS 仅挂在 8010/60D0 组尾，完成后整组释放；不考虑读写擦冲突与读抢占。</div>
+      </div>
+    </div>
   </aside>
 
   <main>
@@ -665,6 +717,40 @@
 
       <!-- KPI Row -->
       <div class="kpi-grid" id="kpiGrid"></div>
+
+      <!-- Flow Control & Busy/Idle Window Summary (shown when enabled) -->
+      <div class="card" id="flowControlCard" style="display:none;">
+        <div class="card-title">
+          <span>NFI 流控与忙闲窗口分析 <span class="hint" id="fcMeta"></span></span>
+          <span class="hint" id="fcTimingHint"></span>
+        </div>
+        <div class="kpi-grid" id="fcKpiGrid" style="margin-bottom:12px;"></div>
+        <div class="charts-grid">
+          <div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Channel 并行与时间隐藏（同 CH 不同 Die Interleave）</div>
+            <div id="fcChannelBox"></div>
+          </div>
+          <div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Per-Die 流控水位与利用率</div>
+            <div class="table-wrap" style="max-height:220px;">
+              <table class="cmd-table">
+                <thead>
+                  <tr>
+                    <th>Die</th>
+                    <th>命令数</th>
+                    <th>峰值/上限</th>
+                    <th>阻塞次数</th>
+                    <th>等待 (ms)</th>
+                    <th>活跃 (ms)</th>
+                    <th>利用率</th>
+                  </tr>
+                </thead>
+                <tbody id="fcDieTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <!-- Charts Row 1: Load Balance + Heatmap -->
       <div class="charts-grid">
@@ -751,6 +837,7 @@
                 <th>Mask</th>
                 <th>GLPA (4K Cnt)</th>
                 <th>Flags</th>
+                <th>Issue / Done / Wait (us)</th>
               </tr>
             </thead>
             <tbody id="cmdTbody"></tbody>
@@ -880,6 +967,25 @@ function loadProfileIntoEditor(p) {
     document.getElementById('qColdPolicy').value = p.config.ftl.cold_read_policy;
     document.getElementById('qErase').checked = !!p.config.ftl.erase_on_new_block;
     document.getElementById('qDout').checked = !!p.config.ftl.emit_read_data_out;
+    const fc = p.config.nfi?.flow_control;
+    if (fc) {
+      document.getElementById('fcEnabled').checked = !!fc.enabled;
+      document.getElementById('fcMaxGlobal').value = fc.max_global_cmds ?? 256;
+      document.getElementById('fcMaxDie').value = fc.max_die_cmds ?? 18;
+      document.getElementById('fcCorner').value = fc.timing_corner || 'typical';
+      document.getElementById('fcTrTyp').value = fc.t_r_typ_us ?? 22;
+      document.getElementById('fcTrMax').value = fc.t_r_max_us ?? 23;
+      document.getElementById('fcTprogTyp').value = fc.t_prog_typ_us ?? 335;
+      document.getElementById('fcTprogMax').value = fc.t_prog_max_us ?? 700;
+      document.getElementById('fcTbersTyp').value = fc.t_bers_typ_us ?? 7000;
+      document.getElementById('fcTbersMax').value = fc.t_bers_max_us ?? 16000;
+      document.getElementById('fcBusR').value = fc.bus_xfer_read_us ?? 0;
+      document.getElementById('fcBusP').value = fc.bus_xfer_prog_us ?? 0;
+      document.getElementById('fcBusE').value = fc.bus_xfer_erase_us ?? 0;
+      document.getElementById('fcBypass').checked = fc.bypass_blocked_die !== false;
+      document.getElementById('fcUseSendTime').checked = fc.use_send_time !== false;
+      toggleFcInputs();
+    }
   }
   document.getElementById('tomlMsg').textContent = p.parse_error ? `错误: ${p.parse_error}` : '';
 }
@@ -914,6 +1020,10 @@ function toggleSplitInputs() {
   document.getElementById('splitGapWrap').style.display = splitMode === 'idle_gap' ? 'block' : 'none';
   document.getElementById('splitRangesWrap').style.display = splitMode === 'manual_ranges' ? 'block' : 'none';
   document.getElementById('splitCsvWrap').style.display = (splitMode !== 'none' && isCsv) ? 'block' : 'none';
+}
+
+function toggleFcInputs() {
+  document.getElementById('fcWrap').style.display = document.getElementById('fcEnabled').checked ? 'block' : 'none';
 }
 
 async function pickFile(kind, btn) {
@@ -1023,6 +1133,21 @@ async function runSimulation() {
     idle_gap_ms: Number.isFinite(idleGapRaw) && idleGapRaw > 0 ? idleGapRaw : 100,
     manual_ranges: splitMode === 'manual_ranges' ? document.getElementById('manualRanges').value : '',
     split_csv_files: splitMode !== 'none' && document.getElementById('splitCsvFiles').checked,
+    fc_enabled: document.getElementById('fcEnabled').checked,
+    fc_max_global_cmds: Number(document.getElementById('fcMaxGlobal').value) || 256,
+    fc_max_die_cmds: Number(document.getElementById('fcMaxDie').value) || 18,
+    fc_bypass_blocked_die: document.getElementById('fcBypass').checked,
+    fc_use_send_time: document.getElementById('fcUseSendTime').checked,
+    fc_timing_corner: document.getElementById('fcCorner').value,
+    fc_t_r_typ_us: Number(document.getElementById('fcTrTyp').value),
+    fc_t_r_max_us: Number(document.getElementById('fcTrMax').value),
+    fc_t_prog_typ_us: Number(document.getElementById('fcTprogTyp').value),
+    fc_t_prog_max_us: Number(document.getElementById('fcTprogMax').value),
+    fc_t_bers_typ_us: Number(document.getElementById('fcTbersTyp').value),
+    fc_t_bers_max_us: Number(document.getElementById('fcTbersMax').value),
+    fc_bus_xfer_read_us: Number(document.getElementById('fcBusR').value) || 0,
+    fc_bus_xfer_prog_us: Number(document.getElementById('fcBusP').value) || 0,
+    fc_bus_xfer_erase_us: Number(document.getElementById('fcBusE').value) || 0,
   };
 
   document.getElementById('progressWrap').style.display = 'block';
@@ -1145,8 +1270,83 @@ function renderDashboard(job) {
   document.getElementById('btnDlCsv').disabled = !job.output_csv_path;
 
   renderSegments(job);
+  renderFlowControl(job);
   renderActiveStats(job);
   initCmdPreview(job.preview_cmds || [], s.nfi.total_cmds, s.segments || []);
+}
+
+function renderFlowControl(job) {
+  const fc = job.stats?.flow_control;
+  const card = document.getElementById('flowControlCard');
+  if (!fc || !fc.enabled) {
+    card.style.display = 'none';
+    return;
+  }
+  card.style.display = 'block';
+  document.getElementById('fcMeta').textContent =
+    `(${fc.timing_corner} · 全局 ${fc.max_global_cmds} / 单 Die ${fc.max_die_cmds} · ${fc.bypass_blocked_die ? '满Die绕过' : '严格阻塞'} · ${fc.use_send_time ? '按send_time' : '极限背压'})`;
+  document.getElementById('fcTimingHint').textContent =
+    `tR=${fc.t_r_us}us · tPROG=${fc.t_prog_us}us · tBERS=${(fc.t_bers_us / 1000).toFixed(1)}ms`;
+
+  const peakPct = ((fc.peak_global_inflight / Math.max(1, fc.max_global_cmds)) * 100).toFixed(1);
+  const kpis = [
+    {
+      label: '全局在飞水位峰值',
+      val: `${fc.peak_global_inflight} <span style="font-size:13px;color:var(--muted)">/ ${fc.max_global_cmds} (${peakPct}%)</span>`,
+      sub: `全局阻塞: ${fc.global_stall_count} 次`,
+    },
+    {
+      label: 'Die 流控阻塞与绕过',
+      val: `${fc.die_stall_count.toLocaleString()} 次`,
+      sub: `绕过队头: ${fc.bypassed_groups.toLocaleString()} 组 · 最大等待: ${fc.max_wait_us.toFixed(1)} us`,
+    },
+    {
+      label: '有效并行度 & 隐藏时间',
+      val: `${fc.effective_parallelism.toFixed(2)}x`,
+      sub: `隐藏 ${(fc.hidden_busy_us / 1000).toFixed(2)} ms · 活跃 ${(fc.active_busy_span_us / 1000).toFixed(2)} ms`,
+    },
+    {
+      label: '总窗口跨度 (Wall)',
+      val: `${(fc.wall_duration_us / 1000).toFixed(2)} ms`,
+      sub: `累计阵列忙 ${(fc.sum_array_busy_us / 1000).toFixed(2)} ms`,
+    },
+  ];
+  document.getElementById('fcKpiGrid').innerHTML = kpis.map(k => `
+    <div class="kpi" style="background:#0d1426;">
+      <div class="kpi-label">${escapeHtml(k.label)}</div>
+      <div class="kpi-val" style="font-size:18px;">${k.val}</div>
+      <div class="kpi-sub">${escapeHtml(k.sub)}</div>
+    </div>
+  `).join('');
+
+  const chs = fc.per_channel || [];
+  const maxSum = Math.max(1e-6, ...chs.map(c => c.sum_array_busy_us));
+  document.getElementById('fcChannelBox').innerHTML = chs.map(c => {
+    const activeW = (c.active_span_us / maxSum) * 100;
+    const hiddenW = (c.hidden_busy_us / maxSum) * 100;
+    return `
+      <div class="bar-row" style="grid-template-columns:56px 1fr 180px;" title="活跃 ${(c.active_span_us/1000).toFixed(2)}ms + 隐藏 ${(c.hidden_busy_us/1000).toFixed(2)}ms = 累计忙 ${(c.sum_array_busy_us/1000).toFixed(2)}ms">
+        <div>CH${c.ch}</div>
+        <div class="bar-track">
+          <div class="bar-seg seg-read" style="width:${activeW.toFixed(2)}%"></div>
+          <div class="bar-seg seg-cyan" style="width:${hiddenW.toFixed(2)}%"></div>
+        </div>
+        <div style="text-align:right;color:var(--muted)">${c.avg_parallelism.toFixed(2)}x · 隐${(c.hidden_busy_us/1000).toFixed(1)}ms</div>
+      </div>
+    `;
+  }).join('') + `<div class="legend" style="margin-top:6px;margin-bottom:0;"><span><i class="dot seg-read"></i>活跃跨度</span><span><i class="dot seg-cyan"></i>Interleave 隐藏时间</span></div>`;
+
+  document.getElementById('fcDieTbody').innerHTML = (fc.per_die || []).map(d => `
+    <tr>
+      <td><b>${escapeHtml(d.die_label)}</b></td>
+      <td>${d.issued_cmds.toLocaleString()}</td>
+      <td style="color:${d.peak_inflight >= fc.max_die_cmds ? '#fcd34d' : 'var(--text)'}">${d.peak_inflight} / ${fc.max_die_cmds}</td>
+      <td>${d.stall_count.toLocaleString()}</td>
+      <td>${(d.wait_us / 1000).toFixed(2)}</td>
+      <td>${(d.active_busy_us / 1000).toFixed(2)}</td>
+      <td>${d.utilization_pct.toFixed(1)}%</td>
+    </tr>
+  `).join('');
 }
 
 function renderSegments(job) {
@@ -1511,6 +1711,7 @@ function renderCmdTable() {
       <td>0x${c.sector_mask.toString(16).toUpperCase()}</td>
       <td>${c.glpa_start != null ? `${c.glpa_start} (${c.glpa_count})` : '-'}</td>
       <td>${c.is_cold_read ? 'COLD ' : ''}${c.is_dummy ? 'DUMMY' : ''}</td>
+      <td style="color:${(c.fc_wait_us ?? 0) > 0 ? '#fcd34d' : 'var(--muted)'}">${c.issue_us != null ? `${c.issue_us.toFixed(1)} / ${(c.done_us ?? 0).toFixed(1)} / ${(c.fc_wait_us ?? 0).toFixed(1)}` : '-'}</td>
     </tr>
   `).join('');
 

@@ -12,6 +12,7 @@ use nfi_core::config::SimConfig;
 use nfi_core::export::csv_exporter::CsvExporter;
 use nfi_core::export::split_csv_exporter::SplitCsvExporter;
 use nfi_core::export::{NullExporter, PreviewTeeExporter};
+use nfi_core::flow_control::TimingCorner;
 use nfi_core::nfi::cmd_gen::NfiCommand;
 use nfi_core::run_pipeline_with_progress;
 use nfi_core::segment::{parse_manual_ranges_str, SplitMode, TimeUnit};
@@ -168,6 +169,36 @@ struct RunJobReq {
     manual_ranges: Option<String>,
     #[serde(default)]
     split_csv_files: Option<bool>,
+    #[serde(default)]
+    fc_enabled: Option<bool>,
+    #[serde(default)]
+    fc_max_global_cmds: Option<usize>,
+    #[serde(default)]
+    fc_max_die_cmds: Option<usize>,
+    #[serde(default)]
+    fc_bypass_blocked_die: Option<bool>,
+    #[serde(default)]
+    fc_use_send_time: Option<bool>,
+    #[serde(default)]
+    fc_timing_corner: Option<String>,
+    #[serde(default)]
+    fc_t_r_typ_us: Option<f64>,
+    #[serde(default)]
+    fc_t_r_max_us: Option<f64>,
+    #[serde(default)]
+    fc_t_prog_typ_us: Option<f64>,
+    #[serde(default)]
+    fc_t_prog_max_us: Option<f64>,
+    #[serde(default)]
+    fc_t_bers_typ_us: Option<f64>,
+    #[serde(default)]
+    fc_t_bers_max_us: Option<f64>,
+    #[serde(default)]
+    fc_bus_xfer_read_us: Option<f64>,
+    #[serde(default)]
+    fc_bus_xfer_prog_us: Option<f64>,
+    #[serde(default)]
+    fc_bus_xfer_erase_us: Option<f64>,
 }
 
 fn default_mode() -> String {
@@ -690,6 +721,58 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
             .context("invalid segmentation configuration")?;
     }
 
+    let mut fc_overridden = false;
+    if let Some(en) = req.fc_enabled {
+        cfg.nfi.flow_control.enabled = en;
+        fc_overridden = true;
+    }
+    if let Some(cap) = req.fc_max_global_cmds {
+        cfg.nfi.flow_control.max_global_cmds = cap;
+        fc_overridden = true;
+    }
+    if let Some(cap) = req.fc_max_die_cmds {
+        cfg.nfi.flow_control.max_die_cmds = cap;
+        fc_overridden = true;
+    }
+    if let Some(bp) = req.fc_bypass_blocked_die {
+        cfg.nfi.flow_control.bypass_blocked_die = bp;
+        fc_overridden = true;
+    }
+    if let Some(ust) = req.fc_use_send_time {
+        cfg.nfi.flow_control.use_send_time = ust;
+        fc_overridden = true;
+    }
+    if let Some(ref corner) = req.fc_timing_corner {
+        cfg.nfi.flow_control.timing_corner = match corner.trim().to_ascii_lowercase().as_str() {
+            "typical" | "typ" | "" => TimingCorner::Typical,
+            "max" | "worst" => TimingCorner::Max,
+            other => anyhow::bail!("unsupported fc_timing_corner: {other}"),
+        };
+        fc_overridden = true;
+    }
+    for (opt, target) in [
+        (req.fc_t_r_typ_us, &mut cfg.nfi.flow_control.t_r_typ_us),
+        (req.fc_t_r_max_us, &mut cfg.nfi.flow_control.t_r_max_us),
+        (req.fc_t_prog_typ_us, &mut cfg.nfi.flow_control.t_prog_typ_us),
+        (req.fc_t_prog_max_us, &mut cfg.nfi.flow_control.t_prog_max_us),
+        (req.fc_t_bers_typ_us, &mut cfg.nfi.flow_control.t_bers_typ_us),
+        (req.fc_t_bers_max_us, &mut cfg.nfi.flow_control.t_bers_max_us),
+        (req.fc_bus_xfer_read_us, &mut cfg.nfi.flow_control.bus_xfer_read_us),
+        (req.fc_bus_xfer_prog_us, &mut cfg.nfi.flow_control.bus_xfer_prog_us),
+        (req.fc_bus_xfer_erase_us, &mut cfg.nfi.flow_control.bus_xfer_erase_us),
+    ] {
+        if let Some(v) = opt {
+            *target = v;
+            fc_overridden = true;
+        }
+    }
+    if fc_overridden {
+        cfg.nfi
+            .flow_control
+            .validate()
+            .context("invalid flow control configuration")?;
+    }
+
     let is_stats_only = req.mode == "stats_only";
     let trace_path = req
         .trace_path
@@ -871,9 +954,10 @@ fn execute_job(
         }
     };
 
+    let include_fc = cfg.nfi.flow_control.enabled;
     let (stats, preview, seg_files) = if let Some(csv_path) = output_csv_path {
         if cfg.trace.segmentation.split_csv_files && cfg.trace.segmentation.mode != SplitMode::None {
-            let exp = SplitCsvExporter::create(csv_path, true)?;
+            let exp = SplitCsvExporter::create_with_fc(csv_path, true, include_fc)?;
             let mut tee = PreviewTeeExporter::new(exp, preview_limit);
             let stats =
                 run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
@@ -885,7 +969,7 @@ fn execute_job(
                 .collect();
             (stats, preview, seg_files)
         } else {
-            let csv_exp = CsvExporter::create(csv_path)?;
+            let csv_exp = CsvExporter::create_with_fc(csv_path, include_fc)?;
             let mut tee = PreviewTeeExporter::new(csv_exp, preview_limit);
             let stats =
                 run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
