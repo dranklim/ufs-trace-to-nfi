@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::segment::SegmentationConfig;
 
 pub const MAX_PAGE2WL_SEGMENTS: usize = 32;
 
@@ -34,6 +35,8 @@ pub struct TraceConfig {
     pub default_lun_stride_glpa: u64,
     #[serde(default)]
     pub lun_offsets: HashMap<String, u64>,
+    #[serde(default)]
+    pub segmentation: SegmentationConfig,
 }
 
 fn default_host_sector_size() -> u64 {
@@ -361,6 +364,7 @@ impl SimConfig {
                 "trace.default_lun_stride_glpa must be > 0 to isolate LUN GLPA spaces".into(),
             ));
         }
+        self.trace.segmentation.validate()?;
 
         // Validate LUN keys parse cleanly and no two distinct LUNs share the exact same base offset
         let mut seen_luns = HashSet::new();

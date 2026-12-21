@@ -3,28 +3,32 @@ use std::collections::{HashMap, HashSet};
 use crate::config::SimConfig;
 use crate::parser::{HostEvent, HostIoCmd};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FeRequest {
     Read {
         line_index: u64,
+        send_time: Option<f64>,
         tag: Option<u32>,
         glpa_start: u64,
         glpa_count: u64,
     },
     Write {
         line_index: u64,
+        send_time: Option<f64>,
         tag: Option<u32>,
         glpa_start: u64,
         glpa_count: u64,
     },
     Unmap {
         line_index: u64,
+        send_time: Option<f64>,
         tag: Option<u32>,
         glpa_start: u64,
         glpa_count: u64,
     },
     SyncCache {
         line_index: u64,
+        send_time: Option<f64>,
         tag: Option<u32>,
     },
 }
@@ -56,6 +60,7 @@ impl Frontend {
                 let (glpa_start, glpa_count) = self.lba_to_glpa_range(cmd);
                 Some(FeRequest::Read {
                     line_index: cmd.line_index,
+                    send_time: cmd.send_time,
                     tag: cmd.tag,
                     glpa_start,
                     glpa_count,
@@ -65,6 +70,7 @@ impl Frontend {
                 let (glpa_start, glpa_count) = self.lba_to_glpa_range(cmd);
                 Some(FeRequest::Write {
                     line_index: cmd.line_index,
+                    send_time: cmd.send_time,
                     tag: cmd.tag,
                     glpa_start,
                     glpa_count,
@@ -74,15 +80,20 @@ impl Frontend {
                 let (glpa_start, glpa_count) = self.lba_to_glpa_range(cmd);
                 Some(FeRequest::Unmap {
                     line_index: cmd.line_index,
+                    send_time: cmd.send_time,
                     tag: cmd.tag,
                     glpa_start,
                     glpa_count,
                 })
             }
             HostEvent::SyncCache {
-                line_index, tag, ..
+                line_index,
+                send_time,
+                tag,
+                ..
             } => Some(FeRequest::SyncCache {
                 line_index: *line_index,
+                send_time: *send_time,
                 tag: *tag,
             }),
             HostEvent::Filtered { .. }

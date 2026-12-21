@@ -1,4 +1,5 @@
 pub mod csv_exporter;
+pub mod split_csv_exporter;
 
 use crate::error::Result;
 use crate::nfi::cmd_gen::NfiCommand;

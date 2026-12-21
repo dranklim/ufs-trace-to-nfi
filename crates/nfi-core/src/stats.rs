@@ -4,6 +4,7 @@ use serde::Serialize;
 
 use crate::config::SimConfig;
 use crate::nfi::cmd_gen::{NfiCommand, NfiOpCategory, NfiOpType};
+use crate::segment::SegmentSummary;
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct HostReadPatternStats {
@@ -180,6 +181,9 @@ pub struct SimStats {
     pub host: HostStats,
     pub ftl: FtlStats,
     pub nfi: NfiStats,
+    /// Per-segment independent analysis when `trace.segmentation.mode != none`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<SegmentSummary>,
 }
 
 impl SimStats {
@@ -214,6 +218,7 @@ impl SimStats {
             host: HostStats::default(),
             ftl: FtlStats::default(),
             nfi: NfiStats::default(),
+            segments: Vec::new(),
         }
     }
 
@@ -531,6 +536,23 @@ impl SimStats {
                 "  - {:<12}: total={} (R={}, P={}, E={})\n",
                 die, load.total_ops, load.read_ops, load.prog_ops, load.erase_ops
             ));
+        }
+        if !self.segments.is_empty() {
+            out.push_str(&format!("Time Segments ({}):\n", self.segments.len()));
+            for seg in &self.segments {
+                out.push_str(&format!(
+                    "  - [{}] {} | dur={:.2} ms | R={} ({:.1} MB/s) W={} ({:.1} MB/s) | NFI={} | die_skew={:.2}%\n",
+                    seg.segment_id,
+                    seg.label,
+                    seg.duration_ms,
+                    seg.stats.host.read_cmds,
+                    seg.read_mb_s,
+                    seg.stats.host.write_cmds,
+                    seg.write_mb_s,
+                    seg.stats.nfi.total_cmds,
+                    seg.stats.nfi.die_skew_pct,
+                ));
+            }
         }
         out
     }

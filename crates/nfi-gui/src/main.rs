@@ -10,9 +10,11 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nfi_core::config::SimConfig;
 use nfi_core::export::csv_exporter::CsvExporter;
+use nfi_core::export::split_csv_exporter::SplitCsvExporter;
 use nfi_core::export::{NullExporter, PreviewTeeExporter};
 use nfi_core::nfi::cmd_gen::NfiCommand;
 use nfi_core::run_pipeline_with_progress;
+use nfi_core::segment::{parse_manual_ranges_str, SplitMode, TimeUnit};
 use nfi_core::stats::SimStats;
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -65,6 +67,7 @@ struct JobState {
     mode: String,
     input_label: String,
     output_csv_path: Option<String>,
+    segment_csv_files: Vec<String>,
     stats_json_path: Option<String>,
     error_message: Option<String>,
     stats: Option<SimStats>,
@@ -85,6 +88,7 @@ impl Default for JobState {
             mode: "csv".into(),
             input_label: String::new(),
             output_csv_path: None,
+            segment_csv_files: Vec::new(),
             stats_json_path: None,
             error_message: None,
             stats: None,
@@ -154,6 +158,16 @@ struct RunJobReq {
     stats_json_path: Option<String>,
     #[serde(default = "default_preview_limit")]
     preview_limit: usize,
+    #[serde(default)]
+    split_mode: Option<String>,
+    #[serde(default)]
+    time_unit: Option<String>,
+    #[serde(default)]
+    idle_gap_ms: Option<f64>,
+    #[serde(default)]
+    manual_ranges: Option<String>,
+    #[serde(default)]
+    split_csv_files: Option<bool>,
 }
 
 fn default_mode() -> String {
@@ -239,7 +253,11 @@ fn open_browser(url: &str) -> Result<()> {
 }
 
 fn handle_request(mut req: Request, state: Arc<AppState>) {
-    let url = req.url().split('?').next().unwrap_or("/").to_string();
+    let raw_url = req.url().to_string();
+    let (url, query) = match raw_url.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_url, String::new()),
+    };
     let method = req.method().clone();
 
     match (method, url.as_str()) {
@@ -352,6 +370,44 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                     Err(e) => respond_error(req, 404, &format!("cannot open CSV '{path}': {e}")),
                 },
                 None => respond_error(req, 404, "no CSV output generated in last run"),
+            }
+        }
+        (Method::Get, "/api/download/segment") => {
+            let seg_id_opt = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("id="))
+                .and_then(|v| v.parse::<usize>().ok());
+            let Some(seg_id) = seg_id_opt else {
+                respond_error(req, 400, "missing or invalid query parameter 'id'");
+                return;
+            };
+            let suffix = format!("_seg_{seg_id:03}.");
+            let path_opt = state
+                .job
+                .lock()
+                .unwrap()
+                .segment_csv_files
+                .iter()
+                .find(|p| p.contains(&suffix))
+                .cloned();
+            match path_opt {
+                Some(path) => match File::open(&path) {
+                    Ok(file) => {
+                        let fname = Path::new(&path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("segment.csv");
+                        let resp = Response::from_file(file)
+                            .with_header(content_type("text/csv; charset=utf-8"))
+                            .with_header(header(
+                                "Content-Disposition",
+                                &format!("attachment; filename=\"{fname}\""),
+                            ));
+                        let _ = req.respond(resp);
+                    }
+                    Err(e) => respond_error(req, 404, &format!("cannot open segment CSV '{path}': {e}")),
+                },
+                None => respond_error(req, 404, &format!("segment CSV for id={seg_id} not found")),
             }
         }
         _ => respond_error(req, 404, "not found"),
@@ -583,8 +639,51 @@ end try"#
 }
 
 fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
-    let cfg = SimConfig::from_toml_str(&req.profile_toml)
+    let mut cfg = SimConfig::from_toml_str(&req.profile_toml)
         .context("invalid TOML profile configuration")?;
+
+    let mut seg_overridden = false;
+    if let Some(ref m) = req.split_mode {
+        cfg.trace.segmentation.mode = match m.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => SplitMode::None,
+            "idle_gap" | "idle-gap" => SplitMode::IdleGap,
+            "manual_ranges" | "manual-ranges" => SplitMode::ManualRanges,
+            other => anyhow::bail!("unsupported split_mode: {other}"),
+        };
+        seg_overridden = true;
+    }
+    if let Some(ref u) = req.time_unit {
+        cfg.trace.segmentation.time_unit = match u.trim().to_ascii_lowercase().as_str() {
+            "s" | "sec" | "second" | "seconds" => TimeUnit::Seconds,
+            "ms" | "msec" | "millisecond" | "milliseconds" => TimeUnit::Milliseconds,
+            "us" | "usec" | "microsecond" | "microseconds" => TimeUnit::Microseconds,
+            "ns" | "nsec" | "nanosecond" | "nanoseconds" => TimeUnit::Nanoseconds,
+            other => anyhow::bail!("unsupported time_unit: {other}"),
+        };
+        seg_overridden = true;
+    }
+    if let Some(gap) = req.idle_gap_ms {
+        cfg.trace.segmentation.idle_gap_ms = gap;
+        seg_overridden = true;
+    }
+    if let Some(ref raw_ranges) = req.manual_ranges {
+        let trimmed = raw_ranges.trim();
+        if !trimmed.is_empty() || cfg.trace.segmentation.mode == SplitMode::ManualRanges {
+            cfg.trace.segmentation.manual_ranges =
+                parse_manual_ranges_str(trimmed).context("invalid manual_ranges format")?;
+            seg_overridden = true;
+        }
+    }
+    if let Some(split_csv) = req.split_csv_files {
+        cfg.trace.segmentation.split_csv_files = split_csv;
+        seg_overridden = true;
+    }
+    if seg_overridden {
+        cfg.trace
+            .segmentation
+            .validate()
+            .context("invalid segmentation configuration")?;
+    }
 
     let is_stats_only = req.mode == "stats_only";
     let trace_path = req
@@ -654,6 +753,7 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
             mode: req.mode.clone(),
             input_label,
             output_csv_path: output_csv_path.as_ref().map(|p| p.display().to_string()),
+            segment_csv_files: Vec::new(),
             stats_json_path: stats_json_path.as_ref().map(|p| p.display().to_string()),
             error_message: None,
             stats: None,
@@ -684,13 +784,14 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
         }
         guard.elapsed_ms = elapsed_ms;
         match res {
-            Ok((stats, preview)) => {
+            Ok((stats, preview, seg_files)) => {
                 guard.host_events = stats.host.total_events;
                 guard.nfi_cmds = stats.nfi.total_cmds;
                 if let Some(tot) = guard.total_bytes {
                     guard.bytes_read = tot;
                     guard.progress_pct = Some(100.0);
                 }
+                guard.segment_csv_files = seg_files;
                 guard.stats = Some(stats);
                 guard.preview_cmds = preview;
                 guard.phase = JobPhase::Done;
@@ -716,7 +817,7 @@ fn execute_job(
     state: &Arc<AppState>,
     job_id: u64,
     start: Instant,
-) -> Result<(SimStats, Vec<NfiCommand>)> {
+) -> Result<(SimStats, Vec<NfiCommand>, Vec<String>)> {
     let (reader, total_bytes): (Box<dyn Read>, Option<u64>) = if let Some(path) = trace_path {
         let f = File::open(&path)?;
         let len = f.metadata().ok().map(|m| m.len());
@@ -753,19 +854,33 @@ fn execute_job(
         }
     };
 
-    let (stats, preview) = if let Some(csv_path) = output_csv_path {
-        let csv_exp = CsvExporter::create(csv_path)?;
-        let mut tee = PreviewTeeExporter::new(csv_exp, preview_limit);
-        let stats =
-            run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
-        let (_, preview) = tee.into_inner();
-        (stats, preview)
+    let (stats, preview, seg_files) = if let Some(csv_path) = output_csv_path {
+        if cfg.trace.segmentation.split_csv_files && cfg.trace.segmentation.mode != SplitMode::None {
+            let exp = SplitCsvExporter::create(csv_path, true)?;
+            let mut tee = PreviewTeeExporter::new(exp, preview_limit);
+            let stats =
+                run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
+            let (exp, preview) = tee.into_inner();
+            let seg_files = exp
+                .segment_files
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            (stats, preview, seg_files)
+        } else {
+            let csv_exp = CsvExporter::create(csv_path)?;
+            let mut tee = PreviewTeeExporter::new(csv_exp, preview_limit);
+            let stats =
+                run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
+            let (_, preview) = tee.into_inner();
+            (stats, preview, Vec::new())
+        }
     } else {
         let mut tee = PreviewTeeExporter::new(NullExporter, preview_limit);
         let stats =
             run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
         let (_, preview) = tee.into_inner();
-        (stats, preview)
+        (stats, preview, Vec::new())
     };
 
     if let Some(sp) = stats_json_path {
@@ -777,7 +892,7 @@ fn execute_job(
         fs::write(sp, stats.to_json_pretty()?)?;
     }
 
-    Ok((stats, preview))
+    Ok((stats, preview, seg_files))
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(req: &mut Request) -> Result<T> {

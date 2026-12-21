@@ -5,6 +5,7 @@ pub mod fe;
 pub mod ftl;
 pub mod nfi;
 pub mod parser;
+pub mod segment;
 pub mod stats;
 
 use std::cell::Cell;
@@ -15,10 +16,12 @@ use std::rc::Rc;
 use config::SimConfig;
 use error::Result;
 use export::csv_exporter::CsvExporter;
+use export::split_csv_exporter::SplitCsvExporter;
 use export::NfiExporter;
 use fe::Frontend;
 use ftl::engine::FtlEngine;
 use parser::{HostEvent, TraceParser};
+use segment::SegmentTracker;
 use stats::SimStats;
 
 /// Periodic progress snapshot emitted during streaming pipeline execution.
@@ -73,11 +76,14 @@ pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnap
     let fe = Frontend::new(cfg);
     let mut ftl = FtlEngine::new(cfg.clone())?;
     let mut stats = SimStats::new(cfg);
+    let mut seg_tracker = SegmentTracker::new(cfg);
 
     while let Some(event) = parser.next_event()? {
         stats.host.total_events += 1;
         match &event {
-            HostEvent::Filtered { opcode, command } => {
+            HostEvent::Filtered {
+                opcode, command, ..
+            } => {
                 stats.record_filtered(opcode, command);
             }
             HostEvent::SkippedUnmatched => {
@@ -88,7 +94,17 @@ pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnap
             }
             _ => {
                 if let Some(req) = fe.translate(&event) {
-                    ftl.process_request(&req, exporter, &mut stats)?;
+                    let send_time = match &req {
+                        fe::FeRequest::Read { send_time, .. }
+                        | fe::FeRequest::Write { send_time, .. }
+                        | fe::FeRequest::Unmap { send_time, .. }
+                        | fe::FeRequest::SyncCache { send_time, .. } => *send_time,
+                    };
+                    let seg_id = seg_tracker.assign_data_cmd(send_time);
+                    if let Some(ss) = seg_tracker.stats_mut(seg_id) {
+                        ss.host.total_events += 1;
+                    }
+                    ftl.process_request(&req, seg_id, exporter, &mut stats, &mut seg_tracker)?;
                 }
             }
         }
@@ -102,9 +118,12 @@ pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnap
         }
     }
 
-    ftl.finish(exporter, &mut stats)?;
+    ftl.finish(exporter, &mut stats, &mut seg_tracker)?;
     exporter.finish()?;
     stats.finalize();
+    if seg_tracker.is_enabled() {
+        stats.segments = seg_tracker.finalize();
+    }
     on_progress(ProgressSnapshot {
         host_events: stats.host.total_events,
         nfi_cmds: stats.nfi.total_cmds,
@@ -114,7 +133,7 @@ pub fn run_pipeline_with_progress<R: Read, E: NfiExporter, F: FnMut(ProgressSnap
     Ok(stats)
 }
 
-/// Convenience helper for file-to-file CSV conversion.
+/// Convenience helper for file-to-file CSV conversion (honors `trace.segmentation.split_csv_files`).
 pub fn run_file_to_csv(
     cfg: &SimConfig,
     trace_path: impl AsRef<Path>,
@@ -122,8 +141,13 @@ pub fn run_file_to_csv(
 ) -> Result<SimStats> {
     let file = std::fs::File::open(trace_path)?;
     let reader = std::io::BufReader::with_capacity(256 * 1024, file);
-    let mut exporter = CsvExporter::create(output_csv_path)?;
-    run_pipeline(cfg, reader, &mut exporter)
+    if cfg.trace.segmentation.split_csv_files && cfg.trace.segmentation.mode != segment::SplitMode::None {
+        let mut exporter = SplitCsvExporter::create(output_csv_path, true)?;
+        run_pipeline(cfg, reader, &mut exporter)
+    } else {
+        let mut exporter = CsvExporter::create(output_csv_path)?;
+        run_pipeline(cfg, reader, &mut exporter)
+    }
 }
 
 /// Convenience helper for stats-only streaming analysis without writing a stimulus file.
@@ -274,6 +298,7 @@ mod tests {
         // LBA 7 * 512 = 3584, size = 1024 -> spans [3584, 4608) -> crosses 4KB boundary (units 0 and 1)
         let cmd = parser::HostIoCmd {
             line_index: 1,
+            send_time: None,
             tag: Some(1),
             lun: 4,
             opcode: parser::OP_READ_10,
@@ -694,5 +719,67 @@ send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
         let snap = last_snap.unwrap();
         assert_eq!(snap.bytes_read, total);
         assert_eq!(snap.total_bytes, Some(total));
+    }
+
+    #[test]
+    fn test_idle_gap_segmentation_continuous_ftl_state() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.trace.segmentation.mode = segment::SplitMode::IdleGap;
+        cfg.trace.segmentation.time_unit = segment::TimeUnit::Seconds;
+        cfg.trace.segmentation.idle_gap_ms = 200.0;
+
+        // Burst 0 (t=10.000..10.050): Write 288KB (72 units) -> triggers Erase + 18 Prog cmds in Seg 0
+        // Idle gap of 500ms (10.050 -> 10.550) splits to Seg 1!
+        // Background DME_SET at t=10.300 must NOT break idle-gap detection.
+        // Burst 1 (t=10.550..10.600): Read LBA 100 -> must hit WARM L2P written in Seg 0 (proving continuous FTL state!)
+        let trace = "\
+send_line_index,send_time,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,10.000,1,0x04,0x2a,WRITE (10),100,294912,72
+2,10.300,,,0x2,DME_SET,,,
+3,10.550,2,0x04,0x28,READ (10),100,4096,1
+4,10.600,3,0x04,0x28,READ (10),104,4096,1
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        assert_eq!(stats.segments.len(), 2);
+        // Seg 0: 1 write (Erase 6 + Prog 18 = 24 NFI cmds)
+        assert_eq!(stats.segments[0].segment_id, 0);
+        assert_eq!(stats.segments[0].stats.host.write_cmds, 1);
+        assert_eq!(stats.segments[0].stats.nfi.total_cmds, 24);
+        // Seg 1: 2 warm reads hitting data written in Seg 0!
+        assert_eq!(stats.segments[1].segment_id, 1);
+        assert_eq!(stats.segments[1].stats.host.read_cmds, 2);
+        assert_eq!(stats.segments[1].stats.ftl.warm_read_4k_units, 2);
+        assert_eq!(stats.segments[1].stats.ftl.cold_read_4k_units, 0);
+        assert!(exporter.commands.iter().take(24).all(|c| c.segment_id == Some(0)));
+        assert!(exporter.commands.iter().skip(24).all(|c| c.segment_id == Some(1)));
+    }
+
+    #[test]
+    fn test_manual_ranges_segmentation() {
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.trace.segmentation.mode = segment::SplitMode::ManualRanges;
+        cfg.trace.segmentation.time_unit = segment::TimeUnit::Seconds;
+        cfg.trace.segmentation.manual_ranges =
+            segment::parse_manual_ranges_str("362.0~362.5, 363.5～364.0").unwrap();
+
+        // t=362.10 -> Seg 0; t=363.00 -> outside ranges (None); t=363.80 -> Seg 1
+        let trace = "\
+send_line_index,send_time,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
+1,362.10,1,0x04,0x28,READ (10),0,4096,1
+2,363.00,2,0x04,0x28,READ (10),4,4096,1
+3,363.80,3,0x04,0x28,READ (10),8,4096,1
+";
+        let mut exporter = VecExporter::default();
+        let stats = run_pipeline(&cfg, trace.as_bytes(), &mut exporter).unwrap();
+
+        assert_eq!(stats.host.read_cmds, 3);
+        assert_eq!(stats.segments.len(), 2);
+        assert_eq!(stats.segments[0].stats.host.read_cmds, 1);
+        assert_eq!(stats.segments[1].stats.host.read_cmds, 1);
+        assert_eq!(exporter.commands[0].segment_id, Some(0));
+        assert_eq!(exporter.commands[1].segment_id, None);
+        assert_eq!(exporter.commands[2].segment_id, Some(1));
     }
 }

@@ -8,6 +8,7 @@ use crate::ftl::allocator::SuperblockAllocator;
 use crate::ftl::l2p::L2pTable;
 use crate::nfi::addr::{Gppa, PageTranslator};
 use crate::nfi::cmd_gen::{NfiCmdGenerator, NfiCommand, NfiOpType};
+use crate::segment::SegmentTracker;
 use crate::stats::SimStats;
 
 #[derive(Debug, Clone, Copy)]
@@ -15,6 +16,7 @@ struct PendingWriteUnit {
     glpa: u64,
     host_line: u64,
     host_tag: Option<u32>,
+    segment_id: Option<usize>,
     valid: bool,
 }
 
@@ -54,8 +56,10 @@ impl FtlEngine {
     pub fn process_request<E: NfiExporter>(
         &mut self,
         req: &FeRequest,
+        segment_id: Option<usize>,
         exporter: &mut E,
         stats: &mut SimStats,
+        seg_tracker: &mut SegmentTracker,
     ) -> Result<()> {
         match *req {
             FeRequest::Read {
@@ -63,19 +67,46 @@ impl FtlEngine {
                 tag,
                 glpa_start,
                 glpa_count,
+                ..
             } => {
                 stats.record_host_read(glpa_start, glpa_count);
-                self.handle_read(line_index, tag, glpa_start, glpa_count, exporter, stats)?;
+                if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                    ss.record_host_read(glpa_start, glpa_count);
+                }
+                self.handle_read(
+                    line_index,
+                    tag,
+                    segment_id,
+                    glpa_start,
+                    glpa_count,
+                    exporter,
+                    stats,
+                    seg_tracker,
+                )?;
             }
             FeRequest::Write {
                 line_index,
                 tag,
                 glpa_start,
                 glpa_count,
+                ..
             } => {
                 stats.host.write_cmds += 1;
                 stats.host.write_4k_units += glpa_count;
-                self.handle_write(line_index, tag, glpa_start, glpa_count, exporter, stats)?;
+                if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                    ss.host.write_cmds += 1;
+                    ss.host.write_4k_units += glpa_count;
+                }
+                self.handle_write(
+                    line_index,
+                    tag,
+                    segment_id,
+                    glpa_start,
+                    glpa_count,
+                    exporter,
+                    stats,
+                    seg_tracker,
+                )?;
             }
             FeRequest::Unmap {
                 glpa_start,
@@ -84,6 +115,10 @@ impl FtlEngine {
             } => {
                 stats.host.unmap_cmds += 1;
                 stats.host.unmap_4k_units += glpa_count;
+                if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                    ss.host.unmap_cmds += 1;
+                    ss.host.unmap_4k_units += glpa_count;
+                }
                 let glpa_end = glpa_start.saturating_add(glpa_count);
 
                 // Fast chunk-aware unmap on L2P table
@@ -116,10 +151,22 @@ impl FtlEngine {
                     }
                 }
             }
-            FeRequest::SyncCache { line_index, tag } => {
+            FeRequest::SyncCache {
+                line_index, tag, ..
+            } => {
                 stats.host.sync_cmds += 1;
+                if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                    ss.host.sync_cmds += 1;
+                }
                 if self.cfg.ftl.flush_pad_dummy && !self.wb_index.is_empty() {
-                    self.flush_write_buffer(line_index, tag, exporter, stats)?;
+                    self.flush_write_buffer(
+                        line_index,
+                        tag,
+                        segment_id,
+                        exporter,
+                        stats,
+                        seg_tracker,
+                    )?;
                 }
             }
         }
@@ -130,26 +177,29 @@ impl FtlEngine {
         &mut self,
         exporter: &mut E,
         stats: &mut SimStats,
+        seg_tracker: &mut SegmentTracker,
     ) -> Result<()> {
         if !self.wb_index.is_empty() {
+            let last_valid = self.write_buf.iter().rev().find(|u| u.valid).copied();
+            let last_line = last_valid.map(|u| u.host_line).unwrap_or(0);
+            let last_tag = last_valid.and_then(|u| u.host_tag);
+            let last_seg = last_valid.and_then(|u| u.segment_id);
+
             if self.cfg.ftl.flush_pad_dummy {
-                let last_line = self
-                    .write_buf
-                    .iter()
-                    .rev()
-                    .find(|u| u.valid)
-                    .map(|u| u.host_line)
-                    .unwrap_or(0);
-                let last_tag = self
-                    .write_buf
-                    .iter()
-                    .rev()
-                    .find(|u| u.valid)
-                    .and_then(|u| u.host_tag);
-                self.flush_write_buffer(last_line, last_tag, exporter, stats)?;
+                self.flush_write_buffer(
+                    last_line,
+                    last_tag,
+                    last_seg,
+                    exporter,
+                    stats,
+                    seg_tracker,
+                )?;
             } else {
-                // Explicitly account for unflushed tail units so host vs backend write totals reconcile
-                stats.ftl.dropped_wb_4k_units += self.wb_index.len() as u64;
+                let dropped = self.wb_index.len() as u64;
+                stats.ftl.dropped_wb_4k_units += dropped;
+                if let Some(ss) = seg_tracker.stats_mut(last_seg) {
+                    ss.ftl.dropped_wb_4k_units += dropped;
+                }
                 self.wb_index.clear();
                 self.write_buf.clear();
             }
@@ -174,14 +224,17 @@ impl FtlEngine {
         self.write_buf = new_buf;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_read<E: NfiExporter>(
         &mut self,
         line_index: u64,
         tag: Option<u32>,
+        segment_id: Option<usize>,
         glpa_start: u64,
         glpa_count: u64,
         exporter: &mut E,
         stats: &mut SimStats,
+        seg_tracker: &mut SegmentTracker,
     ) -> Result<()> {
         #[derive(Default)]
         struct PlaneReadAgg {
@@ -201,6 +254,9 @@ impl FtlEngine {
             // Check Write Buffer first for Read-after-Write cache hit (no NAND Read issued)
             if self.wb_index.contains_key(&glpa) {
                 stats.ftl.wb_read_hit_4k_units += 1;
+                if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                    ss.ftl.wb_read_hit_4k_units += 1;
+                }
                 continue;
             }
 
@@ -214,14 +270,23 @@ impl FtlEngine {
                         self.l2p.set(glpa, gppa);
                         is_cold = true;
                         stats.ftl.cold_read_4k_units += 1;
+                        if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                            ss.ftl.cold_read_4k_units += 1;
+                        }
                     }
                     ColdReadPolicy::SkipUnmapped => {
                         stats.ftl.skipped_cold_read_4k_units += 1;
+                        if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                            ss.ftl.skipped_cold_read_4k_units += 1;
+                        }
                         continue;
                     }
                 }
             } else {
                 stats.ftl.warm_read_4k_units += 1;
+                if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                    ss.ftl.warm_read_4k_units += 1;
+                }
             }
 
             let key: GroupKey = (
@@ -255,6 +320,7 @@ impl FtlEngine {
                         let cmd = self.cmd_gen.build_cmd(
                             line_index,
                             tag,
+                            segment_id,
                             NfiOpType::AiprRead,
                             group_id,
                             blk_type,
@@ -270,12 +336,13 @@ impl FtlEngine {
                             agg.any_cold,
                             false,
                         );
-                        emit(cmd, exporter, stats)?;
+                        emit(cmd, exporter, stats, seg_tracker)?;
 
                         if self.cfg.ftl.emit_read_data_out {
                             let dout = self.cmd_gen.build_cmd(
                                 line_index,
                                 tag,
+                                segment_id,
                                 NfiOpType::ReadDataOut,
                                 group_id,
                                 blk_type,
@@ -291,7 +358,7 @@ impl FtlEngine {
                                 agg.any_cold,
                                 false,
                             );
-                            emit(dout, exporter, stats)?;
+                            emit(dout, exporter, stats, seg_tracker)?;
                         }
                     }
                 }
@@ -302,6 +369,9 @@ impl FtlEngine {
                     let mp_group = self.cmd_gen.alloc_mp_group();
                     if plane_count > 1 {
                         stats.nfi.multiplane_read_groups += 1;
+                        if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                            ss.nfi.multiplane_read_groups += 1;
+                        }
                     }
 
                     let mut dout_list = Vec::new();
@@ -317,6 +387,7 @@ impl FtlEngine {
                         let cmd = self.cmd_gen.build_cmd(
                             line_index,
                             tag,
+                            segment_id,
                             op_type,
                             mp_group,
                             blk_type,
@@ -332,7 +403,7 @@ impl FtlEngine {
                             agg.any_cold,
                             false,
                         );
-                        emit(cmd, exporter, stats)?;
+                        emit(cmd, exporter, stats, seg_tracker)?;
 
                         if self.cfg.ftl.emit_read_data_out {
                             dout_list.push((plane, agg));
@@ -343,6 +414,7 @@ impl FtlEngine {
                         let dout = self.cmd_gen.build_cmd(
                             line_index,
                             tag,
+                            segment_id,
                             NfiOpType::ReadDataOut,
                             mp_group,
                             blk_type,
@@ -358,7 +430,7 @@ impl FtlEngine {
                             agg.any_cold,
                             false,
                         );
-                        emit(dout, exporter, stats)?;
+                        emit(dout, exporter, stats, seg_tracker)?;
                     }
                 }
             }
@@ -366,14 +438,17 @@ impl FtlEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_write<E: NfiExporter>(
         &mut self,
         line_index: u64,
         tag: Option<u32>,
+        segment_id: Option<usize>,
         glpa_start: u64,
         glpa_count: u64,
         exporter: &mut E,
         stats: &mut SimStats,
+        seg_tracker: &mut SegmentTracker,
     ) -> Result<()> {
         for i in 0..glpa_count {
             let glpa = glpa_start + i;
@@ -381,7 +456,11 @@ impl FtlEngine {
             if let Some(&prev_idx) = self.wb_index.get(&glpa) {
                 self.write_buf[prev_idx].host_line = line_index;
                 self.write_buf[prev_idx].host_tag = tag;
+                self.write_buf[prev_idx].segment_id = segment_id;
                 stats.ftl.wb_write_overwrite_4k_units += 1;
+                if let Some(ss) = seg_tracker.stats_mut(segment_id) {
+                    ss.ftl.wb_write_overwrite_4k_units += 1;
+                }
                 continue;
             }
             let idx = self.write_buf.len();
@@ -389,12 +468,13 @@ impl FtlEngine {
                 glpa,
                 host_line: line_index,
                 host_tag: tag,
+                segment_id,
                 valid: true,
             });
             self.wb_index.insert(glpa, idx);
 
             if self.wb_index.len() >= self.allocator.next_pu_units() {
-                self.flush_write_buffer(line_index, tag, exporter, stats)?;
+                self.flush_write_buffer(line_index, tag, segment_id, exporter, stats, seg_tracker)?;
             }
         }
         Ok(())
@@ -414,8 +494,10 @@ impl FtlEngine {
         &mut self,
         trigger_line: u64,
         trigger_tag: Option<u32>,
+        trigger_segment_id: Option<usize>,
         exporter: &mut E,
         stats: &mut SimStats,
+        seg_tracker: &mut SegmentTracker,
     ) -> Result<()> {
         if self.wb_index.is_empty() {
             self.write_buf.clear();
@@ -432,6 +514,9 @@ impl FtlEngine {
             let erase_group = self.cmd_gen.alloc_mp_group();
             if planes > 1 {
                 stats.nfi.multiplane_erase_groups += 1;
+                if let Some(ss) = seg_tracker.stats_mut(trigger_segment_id) {
+                    ss.nfi.multiplane_erase_groups += 1;
+                }
             }
             for plane in 0..planes {
                 let op_type = if planes == 1 {
@@ -444,6 +529,7 @@ impl FtlEngine {
                 let cmd = self.cmd_gen.build_cmd(
                     trigger_line,
                     trigger_tag,
+                    trigger_segment_id,
                     op_type,
                     erase_group,
                     self.default_blk_type,
@@ -459,7 +545,7 @@ impl FtlEngine {
                     false,
                     false,
                 );
-                emit(cmd, exporter, stats)?;
+                emit(cmd, exporter, stats, seg_tracker)?;
             }
         }
 
@@ -472,6 +558,11 @@ impl FtlEngine {
         stats.ftl.physical_prog_4k_units += pu_units as u64;
         stats.ftl.dummy_pad_4k_units += dummy_count as u64;
         stats.ftl.pu_flushed_count += 1;
+        if let Some(ss) = seg_tracker.stats_mut(trigger_segment_id) {
+            ss.ftl.physical_prog_4k_units += pu_units as u64;
+            ss.ftl.dummy_pad_4k_units += dummy_count as u64;
+            ss.ftl.pu_flushed_count += 1;
+        }
 
         // Step 1 (FTL): Plane-major vertical packing (Plane 0: LP/MP/UP -> Plane 1: LP/MP/UP -> ...)
         #[derive(Clone, Copy)]
@@ -480,6 +571,7 @@ impl FtlEngine {
             real_in_page: u32,
             host_line: u64,
             host_tag: Option<u32>,
+            segment_id: Option<usize>,
         }
 
         let mut grid = vec![
@@ -488,6 +580,7 @@ impl FtlEngine {
                 real_in_page: 0,
                 host_line: trigger_line,
                 host_tag: trigger_tag,
+                segment_id: trigger_segment_id,
             };
             planes * pages_in_wl
         ];
@@ -516,6 +609,7 @@ impl FtlEngine {
                             slot.first_glpa = Some(unit.glpa);
                             slot.host_line = unit.host_line;
                             slot.host_tag = unit.host_tag;
+                            slot.segment_id = unit.segment_id;
                         }
                         slot.real_in_page += 1;
                     }
@@ -531,6 +625,9 @@ impl FtlEngine {
         let mp_group = self.cmd_gen.alloc_mp_group();
         if planes > 1 {
             stats.nfi.multiplane_prog_groups += 1;
+            if let Some(ss) = seg_tracker.stats_mut(trigger_segment_id) {
+                ss.nfi.multiplane_prog_groups += 1;
+            }
         }
         let full_sector_mask: u16 = (1u16 << self.units_per_page) - 1;
 
@@ -554,6 +651,7 @@ impl FtlEngine {
                 let cmd = self.cmd_gen.build_cmd(
                     slot.host_line,
                     slot.host_tag,
+                    slot.segment_id,
                     op_type,
                     mp_group,
                     self.default_blk_type,
@@ -569,7 +667,7 @@ impl FtlEngine {
                     false,
                     is_dummy,
                 );
-                emit(cmd, exporter, stats)?;
+                emit(cmd, exporter, stats, seg_tracker)?;
             }
         }
 
@@ -577,7 +675,15 @@ impl FtlEngine {
     }
 }
 
-fn emit<E: NfiExporter>(cmd: NfiCommand, exporter: &mut E, stats: &mut SimStats) -> Result<()> {
+fn emit<E: NfiExporter>(
+    cmd: NfiCommand,
+    exporter: &mut E,
+    stats: &mut SimStats,
+    seg_tracker: &mut SegmentTracker,
+) -> Result<()> {
     stats.record_nfi_cmd(&cmd);
+    if let Some(ss) = seg_tracker.stats_mut(cmd.segment_id) {
+        ss.record_nfi_cmd(&cmd);
+    }
     exporter.write_cmd(&cmd)
 }

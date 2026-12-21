@@ -18,6 +18,16 @@ default_lun_stride_glpa = 4294967296
 # "0x00" = 0
 # "0x04" = 4294967296
 
+# 按 send_time 对单份 Trace 分段分析（全局 FTL 状态连续，仅按段独立统计与可选拆文件）
+# mode: "none" (默认关闭) | "idle_gap" (按数据面空闲间隔自动切段) | "manual_ranges" (手动指定时间区间)
+# time_unit: "seconds" (默认) | "milliseconds" | "microseconds" | "nanoseconds"
+# [trace.segmentation]
+# mode = "idle_gap"
+# time_unit = "seconds"
+# idle_gap_ms = 100.0
+# manual_ranges = [{ start = 362.3, end = 362.5 }, { start = 363.7, end = 364.0 }]
+# split_csv_files = false
+
 [nand]
 channels = 2              # [占位] 后续按板卡实际 Channel 数修改
 ces_per_channel = 2       # [占位] 后续按板卡实际 CE/CH 数修改

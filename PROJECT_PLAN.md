@@ -1,7 +1,7 @@
 # UFS Host-to-NFI 全链路 Trace 转换与仿真工具 — 完整项目规划书
 
 - **工作目录**：`/Users/yohanz/workspace/UFS/ufs-trace-to-nfi`
-- **当前状态**：`v0.1.1` 基线已打磨验收并推送私有仓库（Phase 1–3 全部完成，审计漏洞清零）；后续按实际 Datasheet / 大 Trace 推进 Phase 4
+- **当前状态**：`v0.2.0` 新增按 `send_time` 时间分段分析能力（`idle_gap` / `manual_ranges`、跨段全局连续 FTL 状态、主 CSV `segment_id` 列与可选分文件导出、GUI 时间轴与多段联动看板）；后续按实际 Datasheet / 大 Trace 推进 Phase 4
 - **核心目标**：将 UFS 主机侧原始命令 Trace 经过 **FE → FTL → NFI** 全链路逻辑映射，生成后端实际物理地址与 NAND 操作指令序列，输出供 **RTL / 后端仿真器 / 硬件测试平台** 使用的激励文件，并同步提供 **Channel / CE / Die / Plane 负载均衡** 等统计分析与轻量可视化界面。
 
 ---
@@ -190,7 +190,7 @@ erase_multiplane_last       = "60D0"
 
 ### 4.4 激励导出与统计分析
 1. **默认激励导出格式（标准流式 CSV，预留 `NfiExporter` Trait 扩展自定义 RTL/平台格式）**：
-   - 列定义：`seq_id, host_line, host_tag, op_type, mp_group_id, ch, ce, die, plane, block, gppa_page, wl_type, wl_idx, page_offset, sector_mask, nand_cmd, glpa_start, glpa_count, is_cold_read, is_dummy`
+   - 列定义：`seq_id, host_line, host_tag, op_type, mp_group_id, ch, ce, die, plane, block, gppa_page, wl_type, wl_idx, page_offset, sector_mask, nand_cmd, glpa_start, glpa_count, is_cold_read, is_dummy, segment_id`（`segment_id` 在关闭分段或落于手动区间外时为空；启用 `split_csv_files` 时同步生成 `<stem>_seg_000.csv` 等分片文件）
 2. **分析统计指标（输出 `stats.json` + CLI 摘要 + GUI 图表）**：
    - **Host 侧统计**：总行数、各 SCSI 命令计数与数据量、过滤的 DME/Query 命令统计。
    - **负载均衡统计**：按 `Channel`、`CE`、`Die`、`Plane` 维度统计 Read / Program / Erase 次数与 4KB 数据量、占比及最大/最小负载偏斜度（Skew %）。
@@ -273,6 +273,13 @@ erase_multiplane_last       = "60D0"
   - 强化 `page2wl_rules` 上界校验（尾段对齐 `pages_per_block`）、未列示 LUN 与显式偏移避让、CSV/TSV 自动识别分隔符及 `28h` 后缀 Opcode 解析；
   - 统计口径补齐：`first_touch` 首读分离、`bus_data_out_cmds` 独立对账、`wb_write_overwrite_4k_units`、`dropped_wb_4k_units`、`write_amplification`；
   - 验收结果：`cargo clippy --workspace --all-targets -- -D warnings` 零警告，`cargo test` **16/16 全部通过**，100 万行 `--release` 全量 CSV **0.90s**（Peak RSS **48.0 MB**），纯统计 **0.60s**（Peak RSS **47.7 MB**）。
+
+### Phase 3.5 — 时间分段分析（`v0.2.0`）
+- **任务**：
+  1. 解析器提取 `send_time`（支持 `s / ms / us / ns` 单位配置），支持两种切段模式：`idle_gap`（仅按数据面 `READ/WRITE/UNMAP/SYNC` 相邻间隔切段，忽略 `DME/Query`）与 `manual_ranges`（支持 `~` / `～` / `-` 与多分隔符）。
+  2. **全局连续 FTL 状态**：L2P、Write Buffer 与 Superblock 跨段连续推进，仅按段独立聚合 `SimStats`、时长、IOPS 与读写带宽（MB/s）；写缓冲刷盘时保留每页真实 `segment_id` 归属。
+  3. **向后兼容导出**：主 CSV 末尾追加 `segment_id` 列；可选 `SplitCsvExporter`（有界句柄 LRU ≤ 32）同步拆分 `<stem>_seg_000.csv` 等独立文件；CLI 新增 `--split-mode` / `--time-unit` / `--split-gap-ms` / `--split-ranges` / `--split-export-csv`。
+  4. **GUI 联动看板**：侧边栏新增「4. 时间分段分析 (send_time)」配置卡片，看板新增时间轴分布条、分段对比表与药丸切换器（`全局总览` / `Seg N`），一键联动 KPI、负载均衡、热力图、读特征、读大小分布、命令预览筛选及分片 CSV 下载。
 
 ### Phase 4 — 超大 Trace 压测与扩展能力预留
 - **任务**：

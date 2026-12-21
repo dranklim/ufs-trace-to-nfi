@@ -15,9 +15,10 @@ pub const OP_UNMAP: u8 = 0x42;
 pub const OP_SYNC_CACHE_10: u8 = 0x35;
 pub const OP_SYNC_CACHE_16: u8 = 0x91;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HostIoCmd {
     pub line_index: u64,
+    pub send_time: Option<f64>,
     pub tag: Option<u32>,
     pub lun: u8,
     pub opcode: u8,
@@ -26,17 +27,19 @@ pub struct HostIoCmd {
     pub chunk_raw: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum HostEvent {
     Read(HostIoCmd),
     Write(HostIoCmd),
     Unmap(HostIoCmd),
     SyncCache {
         line_index: u64,
+        send_time: Option<f64>,
         tag: Option<u32>,
         lun: u8,
     },
     Filtered {
+        send_time: Option<f64>,
         opcode: String,
         command: String,
     },
@@ -52,6 +55,7 @@ pub enum HostEvent {
 struct ColMap {
     match_col: Option<usize>,
     send_line_index: Option<usize>,
+    send_time: Option<usize>,
     tag: Option<usize>,
     lun: Option<usize>,
     opcode: usize,
@@ -147,6 +151,11 @@ impl<R: Read> TraceParser<R> {
                 .get("send_line_index")
                 .or_else(|| map.get("line_index"))
                 .copied(),
+            send_time: map
+                .get("send_time")
+                .or_else(|| map.get("timestamp"))
+                .or_else(|| map.get("time"))
+                .copied(),
             tag: map.get("tag").copied(),
             lun: map.get("lun").copied(),
             opcode,
@@ -194,8 +203,16 @@ impl<R: Read> TraceParser<R> {
                 .unwrap_or("")
                 .trim();
 
+            let send_time = self
+                .cols
+                .send_time
+                .and_then(|i| self.record.get(i))
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+
             let Some(opcode) = parse_u8_hex_or_dec(opcode_raw) else {
                 return Ok(Some(HostEvent::Filtered {
+                    send_time,
                     opcode: opcode_raw.to_string(),
                     command: command_name.to_string(),
                 }));
@@ -222,7 +239,7 @@ impl<R: Read> TraceParser<R> {
 
             match opcode {
                 OP_READ_10 | OP_READ_16 => {
-                    if let Some(cmd) = self.parse_io_cmd(line_index, tag, lun_opt, opcode) {
+                    if let Some(cmd) = self.parse_io_cmd(line_index, send_time, tag, lun_opt, opcode) {
                         return Ok(Some(HostEvent::Read(cmd)));
                     }
                     return Ok(Some(HostEvent::MalformedIo {
@@ -232,7 +249,7 @@ impl<R: Read> TraceParser<R> {
                     }));
                 }
                 OP_WRITE_10 | OP_WRITE_16 => {
-                    if let Some(cmd) = self.parse_io_cmd(line_index, tag, lun_opt, opcode) {
+                    if let Some(cmd) = self.parse_io_cmd(line_index, send_time, tag, lun_opt, opcode) {
                         return Ok(Some(HostEvent::Write(cmd)));
                     }
                     return Ok(Some(HostEvent::MalformedIo {
@@ -242,7 +259,7 @@ impl<R: Read> TraceParser<R> {
                     }));
                 }
                 OP_UNMAP => {
-                    if let Some(cmd) = self.parse_io_cmd(line_index, tag, lun_opt, opcode) {
+                    if let Some(cmd) = self.parse_io_cmd(line_index, send_time, tag, lun_opt, opcode) {
                         return Ok(Some(HostEvent::Unmap(cmd)));
                     }
                     return Ok(Some(HostEvent::MalformedIo {
@@ -256,17 +273,20 @@ impl<R: Read> TraceParser<R> {
                     if let Some(lun) = lun_opt {
                         return Ok(Some(HostEvent::SyncCache {
                             line_index,
+                            send_time,
                             tag,
                             lun,
                         }));
                     }
                     return Ok(Some(HostEvent::Filtered {
+                        send_time,
                         opcode: opcode_raw.to_string(),
                         command: command_name.to_string(),
                     }));
                 }
                 _ => {
                     return Ok(Some(HostEvent::Filtered {
+                        send_time,
                         opcode: opcode_raw.to_string(),
                         command: command_name.to_string(),
                     }));
@@ -278,6 +298,7 @@ impl<R: Read> TraceParser<R> {
     fn parse_io_cmd(
         &self,
         line_index: u64,
+        send_time: Option<f64>,
         tag: Option<u32>,
         lun_opt: Option<u8>,
         opcode: u8,
@@ -304,6 +325,7 @@ impl<R: Read> TraceParser<R> {
 
         Some(HostIoCmd {
             line_index,
+            send_time,
             tag,
             lun,
             opcode,

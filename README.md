@@ -13,7 +13,8 @@ cargo run --release --bin nfi-gui
 启动后会自动打开本地浏览器看板（默认 `http://127.0.0.1:7878`）：
 - 支持原生文件选择框直接流式读取本地大 Trace，也支持拖拽上传小文件；
 - 支持在线修改、校验、保存 `profiles/*.toml` 颗粒与指令配置；
-- 提供 Channel / CE / Die / Plane 负载均衡堆叠图、Die × Plane 热力图、4K/8K/12K/16K 读大小分布、Host vs NFI 重复/连续/随机读对比、以及可筛选的 NFI 命令流预览与一键导出。
+- 提供 Channel / CE / Die / Plane 负载均衡堆叠图、Die × Plane 热力图、4K/8K/12K/16K 读大小分布、Host vs NFI 重复/连续/随机读对比、以及可筛选的 NFI 命令流预览与一键导出；
+- 支持按 `send_time` 时间分段分析（`idle_gap` 自动按空闲间隔切段 / `manual_ranges` 手动区间），提供时间轴、分段对比表与全图联动切换，并可选拆分导出 `_seg_000.csv` 等独立文件。
 
 ### 2. 命令行批处理模式（适合超大 Trace / CI）
 ```bash
@@ -30,6 +31,27 @@ cargo run --release --bin nfi-sim -- \
   --input samples/ufs-host-trace.txt \
   --format stats-only \
   --stats samples/out_stats.json
+
+# 按 send_time 空闲间隔自动切段（默认忽略 DME/Query），并拆分导出每段独立 CSV
+cargo run --release --bin nfi-sim -- \
+  --profile profiles/ymtc_x4_9070.toml \
+  --input samples/ufs-host-trace.txt \
+  --output samples/out_nfi_cmds.csv \
+  --stats samples/out_stats.json \
+  --split-mode idle-gap \
+  --time-unit s \
+  --split-gap-ms 100 \
+  --split-export-csv
+
+# 按手动指定时间区间分段分析（全局 FTL 状态跨段连续）
+cargo run --release --bin nfi-sim -- \
+  --profile profiles/ymtc_x4_9070.toml \
+  --input samples/ufs-host-trace.txt \
+  --output samples/out_nfi_cmds.csv \
+  --split-mode manual-ranges \
+  --time-unit s \
+  --split-ranges "362.3~362.5, 363.7~364.0" \
+  --split-export-csv
 ```
 
 ### 3. 运行单元测试
