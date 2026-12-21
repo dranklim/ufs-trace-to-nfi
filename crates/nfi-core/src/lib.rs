@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn test_qlc_with_tlc_edge_wl_segments_config() {
-        let mut toml_str = sample_toml().to_string();
+        let mut toml_str = sample_toml().replace("\r\n", "\n");
         toml_str = toml_str.replace("pages_per_block = 3072", "pages_per_block = 20");
         toml_str = toml_str.replace(
             "segments = [\n  { start_page = 0, end_page = 3072, wl_type = \"TLC\" },\n]",

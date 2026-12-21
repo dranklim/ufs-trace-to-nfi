@@ -72,7 +72,7 @@ jobs:
           Compress-Archive -Path "$pkgDir/*" -DestinationPath $zipPath -Force
 
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-          "$hash  $pkgName.zip" | Set-Content -Path "$zipPath.sha256" -Encoding Ascii
+          [System.IO.File]::WriteAllText("$PWD/$zipPath.sha256", "$hash  $pkgName.zip`n")
 
           "PKG_ZIP=$zipPath" >> $env:GITHUB_ENV
           "PKG_SHA=$zipPath.sha256" >> $env:GITHUB_ENV
