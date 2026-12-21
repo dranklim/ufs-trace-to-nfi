@@ -246,6 +246,15 @@
     margin: 4px 0 2px;
   }
   .kpi-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .rw-bar {
+    height: 6px;
+    background: #0d1426;
+    border: 1px solid #1e2c4a;
+    border-radius: 999px;
+    overflow: hidden;
+    display: flex;
+    margin: 5px 0 4px;
+  }
 
   .charts-grid {
     display: grid;
@@ -474,7 +483,7 @@
       </div>
       <label>本地 Trace 路径（零拷贝流式读取）</label>
       <div class="row">
-        <input type="text" id="tracePath" placeholder="/path/to/ufs-host-trace.txt" />
+        <input type="text" id="tracePath" placeholder="/path/to/ufs-host-trace.txt" onchange="onTracePathInput()" />
         <button class="btn auto" onclick="pickFile('input', this)">浏览...</button>
       </div>
       <div class="chip-list" id="sampleChips"></div>
@@ -489,6 +498,7 @@
     <div class="card">
       <div class="card-title">
         <span>2. 执行模式与输出</span>
+        <button class="btn btn-sm" onclick="refreshAutoOutputNames()">按 Trace 命名</button>
       </div>
       <div class="grid-2" style="margin-bottom:8px;">
         <div>
@@ -508,16 +518,16 @@
         </div>
       </div>
       <div id="csvOutWrap" style="margin-bottom:8px;">
-        <label>输出 NFI CSV 路径</label>
+        <label>输出 NFI CSV 路径（随 Trace 自动命名）</label>
         <div class="row">
-          <input type="text" id="outputCsvPath" placeholder="samples/out_nfi_cmds.csv" />
+          <input type="text" id="outputCsvPath" placeholder="<trace>_nfi_cmds.csv" />
           <button class="btn auto" onclick="pickFile('output_csv', this)">另存为</button>
         </div>
       </div>
       <div style="margin-bottom:8px;">
-        <label>输出 stats.json 路径（可选，留空仅在浏览器导出）</label>
+        <label>输出 stats.json 路径（随 Trace 自动命名，留空则不额外落盘）</label>
         <div class="row">
-          <input type="text" id="statsJsonPath" placeholder="留空则不额外落盘" />
+          <input type="text" id="statsJsonPath" placeholder="<trace>_stats.json" />
           <button class="btn auto" onclick="pickFile('output_stats', this)">另存为</button>
         </div>
       </div>
@@ -638,6 +648,7 @@
                 <th>时间范围</th>
                 <th>时长</th>
                 <th>Host R / W</th>
+                <th>读写比 (数据 / 命令)</th>
                 <th>R / W 带宽 (MB/s)</th>
                 <th>R / W IOPS</th>
                 <th>NFI 总数</th>
@@ -802,14 +813,12 @@ async function init() {
       STATE.uploadedName = null;
       document.getElementById('uploadedLabel').style.display = 'none';
       document.getElementById('tracePath').value = s.path;
-      if (!document.getElementById('outputCsvPath').value) {
-        document.getElementById('outputCsvPath').value = `${data.root_dir}/samples/out_nfi_cmds.csv`;
-      }
+      applyAutoOutputNames(s.path, false);
     };
     chips.appendChild(el);
     if (idx === 0) {
       document.getElementById('tracePath').value = s.path;
-      document.getElementById('outputCsvPath').value = `${data.root_dir}/samples/out_nfi_cmds.csv`;
+      applyAutoOutputNames(s.path, false);
     }
   });
 
@@ -839,6 +848,7 @@ function setupDropzone() {
       const lbl = document.getElementById('uploadedLabel');
       lbl.textContent = `已加载拖拽文件: ${file.name} (${fmtBytes(file.size)})`;
       lbl.style.display = 'block';
+      applyAutoOutputNames(file.name, true);
     };
     reader.readAsText(file);
   };
@@ -925,6 +935,7 @@ async function pickFile(kind, btn) {
         STATE.uploadedName = null;
         document.getElementById('uploadedLabel').style.display = 'none';
         document.getElementById('tracePath').value = data.path;
+        applyAutoOutputNames(data.path, false);
       } else if (kind === 'output_csv') {
         document.getElementById('outputCsvPath').value = data.path;
       } else if (kind === 'output_stats') {
@@ -1202,6 +1213,7 @@ function renderSegments(job) {
         <td>${escapeHtml(rangeStr)}</td>
         <td>${seg.duration_ms.toFixed(1)} ms</td>
         <td>R:${st.host.read_cmds} / W:${st.host.write_cmds}</td>
+        <td>${escapeHtml(formatRwCompact(st.host.read_4k_units, st.host.write_4k_units))} <span style="color:var(--muted)">(${escapeHtml(formatRwCompact(st.host.read_cmds, st.host.write_cmds))})</span></td>
         <td>${seg.read_mb_s.toFixed(1)} / ${seg.write_mb_s.toFixed(1)}</td>
         <td>${Math.round(seg.read_iops).toLocaleString()} / ${Math.round(seg.write_iops).toLocaleString()}</td>
         <td>${st.nfi.total_cmds.toLocaleString()}</td>
@@ -1234,6 +1246,7 @@ function renderActiveStats(job) {
       val: s.host.total_events.toLocaleString(),
       sub: `R:${s.host.read_cmds} W:${s.host.write_cmds} U:${s.host.unmap_cmds} S:${s.host.sync_cmds} F:${s.host.filtered_cmds}`,
     },
+    buildRwRatioKpi(scopePrefix, s),
     {
       label: `${scopePrefix}NFI 物理命令总数`,
       val: s.nfi.total_cmds.toLocaleString(),
@@ -1264,6 +1277,7 @@ function renderActiveStats(job) {
     <div class="kpi">
       <div class="kpi-label">${escapeHtml(k.label)}</div>
       <div class="kpi-val">${k.val}</div>
+      ${k.extra || ''}
       <div class="kpi-sub">${escapeHtml(k.sub)}</div>
     </div>
   `).join('');
@@ -1506,6 +1520,111 @@ function renderCmdTable() {
     `筛选命中 ${total.toLocaleString()} 条 · 第 ${STATE.page + 1} / ${maxPage} 页`;
   document.getElementById('btnPrev').disabled = STATE.page <= 0;
   document.getElementById('btnNext').disabled = STATE.page + 1 >= maxPage;
+}
+
+function calcRwRatio(readVal, writeVal) {
+  const r = Number(readVal) || 0;
+  const w = Number(writeVal) || 0;
+  const total = r + w;
+  if (total <= 0) {
+    return { rPct: 0, wPct: 0, ratioText: '-', compact: '-' };
+  }
+  const rPct = (r / total) * 100;
+  const wPct = (w / total) * 100;
+  const ratioText = w === 0 ? '纯读' : r === 0 ? '纯写' : `${(r / w).toFixed(2)}:1`;
+  return {
+    rPct,
+    wPct,
+    ratioText,
+    compact: `${rPct.toFixed(0)}/${wPct.toFixed(0)}%`,
+  };
+}
+
+function formatRwCompact(readVal, writeVal) {
+  const info = calcRwRatio(readVal, writeVal);
+  return info.compact === '-' ? '-' : `${info.rPct.toFixed(1)}/${info.wPct.toFixed(1)}%`;
+}
+
+function buildRwRatioKpi(scopePrefix, s) {
+  const dataRw = calcRwRatio(s.host.read_4k_units, s.host.write_4k_units);
+  const cmdRw = calcRwRatio(s.host.read_cmds, s.host.write_cmds);
+  const chList = Object.values(s.nfi.per_channel || {});
+  const nfiR = chList.reduce((acc, v) => acc + (v.read_ops || 0), 0);
+  const nfiP = chList.reduce((acc, v) => acc + (v.prog_ops || 0), 0);
+  const nfiRw = calcRwRatio(nfiR, nfiP);
+
+  const mainVal = dataRw.compact === '-'
+    ? '-'
+    : `<span style="color:#60a5fa">${dataRw.rPct.toFixed(1)}%</span> <span style="font-size:14px;color:var(--muted)">:</span> <span style="color:#34d399">${dataRw.wPct.toFixed(1)}%</span>`;
+  const barHtml = `<div class="rw-bar" title="Host 4KB 数据量读写比: Read ${dataRw.rPct.toFixed(2)}% / Write ${dataRw.wPct.toFixed(2)}% (${dataRw.ratioText})">` +
+    `<div class="bar-seg seg-read" style="width:${dataRw.rPct.toFixed(2)}%"></div>` +
+    `<div class="bar-seg seg-prog" style="width:${dataRw.wPct.toFixed(2)}%"></div>` +
+    `</div>`;
+  const sub = `命令 ${cmdRw.compact} (${cmdRw.ratioText}) · 数据 ${dataRw.ratioText} · NFI ${nfiRw.compact}`;
+  return {
+    label: `${scopePrefix}读写比 (4KB R : W)`,
+    val: mainVal,
+    extra: barHtml,
+    sub,
+  };
+}
+
+function deriveOutputPathsFromTrace(rawPath, isInline) {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) return null;
+
+  let dir = '';
+  let base = trimmed;
+  let sep = '/';
+
+  if (isInline) {
+    const root = (STATE.workspace?.root_dir || '').replace(/[\\/]+$/, '');
+    sep = root.includes('\\') && !root.includes('/') ? '\\' : '/';
+    dir = root ? `${root}${sep}samples` : 'samples';
+    base = trimmed.split(/[\\/]/).pop() || trimmed;
+  } else {
+    const lastSlash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+    if (lastSlash >= 0) {
+      sep = trimmed[lastSlash];
+      dir = trimmed.slice(0, lastSlash);
+      base = trimmed.slice(lastSlash + 1);
+    }
+  }
+
+  const dotIdx = base.lastIndexOf('.');
+  const stem = dotIdx > 0 ? base.slice(0, dotIdx) : base;
+  if (!stem) return null;
+
+  const prefix = dir ? `${dir}${sep}` : '';
+  return {
+    csv: `${prefix}${stem}_nfi_cmds.csv`,
+    stats: `${prefix}${stem}_stats.json`,
+  };
+}
+
+function applyAutoOutputNames(rawPath, isInline) {
+  const paths = deriveOutputPathsFromTrace(rawPath, isInline);
+  if (!paths) return;
+  document.getElementById('outputCsvPath').value = paths.csv;
+  document.getElementById('statsJsonPath').value = paths.stats;
+}
+
+function onTracePathInput() {
+  const raw = document.getElementById('tracePath').value.trim();
+  if (!raw) return;
+  STATE.uploadedText = null;
+  STATE.uploadedName = null;
+  document.getElementById('uploadedLabel').style.display = 'none';
+  applyAutoOutputNames(raw, false);
+}
+
+function refreshAutoOutputNames() {
+  const raw = document.getElementById('tracePath').value.trim();
+  if (raw) {
+    applyAutoOutputNames(raw, false);
+  } else if (STATE.uploadedName) {
+    applyAutoOutputNames(STATE.uploadedName, true);
+  }
 }
 
 function downloadStats() { window.location.href = '/api/download/stats'; }

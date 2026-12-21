@@ -333,7 +333,14 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
             Err(e) => respond_error(req, 400, &e.to_string()),
         },
         (Method::Get, "/api/download/stats") => {
-            let stats_opt = state.job.lock().unwrap().stats.clone();
+            let (stats_opt, dl_name) = {
+                let guard = state.job.lock().unwrap();
+                let name = derive_stats_download_name(
+                    guard.stats_json_path.as_deref(),
+                    &guard.input_label,
+                );
+                (guard.stats.clone(), name)
+            };
             match stats_opt {
                 Some(stats) => match stats.to_json_pretty() {
                     Ok(json) => {
@@ -341,7 +348,7 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
                             .with_header(content_type("application/json; charset=utf-8"))
                             .with_header(header(
                                 "Content-Disposition",
-                                "attachment; filename=\"nfi_stats.json\"",
+                                &format!("attachment; filename=\"{dl_name}\""),
                             ));
                         let _ = req.respond(resp);
                     }
@@ -451,11 +458,9 @@ fn build_workspace_bootstrap(root_dir: &Path) -> WorkspaceBootstrap {
             .filter_map(|e| e.ok().map(|d| d.path()))
             .filter(|p| {
                 p.is_file()
-                    && !p
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .starts_with("out_")
+                    && !is_generated_output_name(
+                        p.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                    )
             })
             .collect();
         files.sort();
@@ -711,7 +716,19 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| state.root_dir.join("samples/out_nfi_cmds.csv"));
+            .unwrap_or_else(|| {
+                if let Some(ref tp) = trace_path {
+                    derive_output_path(tp, "_nfi_cmds.csv")
+                } else if let Some(ref name) = req.trace_filename {
+                    let stem = extract_file_stem(name);
+                    state
+                        .root_dir
+                        .join("samples")
+                        .join(format!("{stem}_nfi_cmds.csv"))
+                } else {
+                    state.root_dir.join("samples/out_nfi_cmds.csv")
+                }
+            });
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -921,13 +938,77 @@ fn content_type(val: &str) -> Header {
     header("Content-Type", val)
 }
 
+fn is_generated_output_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("out_")
+        || lower.ends_with("_nfi_cmds.csv")
+        || lower.contains("_nfi_cmds_seg_")
+        || lower.ends_with("_stats.json")
+}
+
+fn extract_file_stem(raw_path: &str) -> String {
+    let base = raw_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw_path)
+        .trim();
+    let stem = match base.rfind('.') {
+        Some(idx) if idx > 0 => &base[..idx],
+        _ => base,
+    };
+    let clean: String = stem
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n'))
+        .collect();
+    if clean.is_empty() {
+        "nfi".to_string()
+    } else {
+        clean
+    }
+}
+
+fn derive_output_path(trace_path: &Path, suffix: &str) -> PathBuf {
+    let stem = trace_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("nfi");
+    let fname = format!("{stem}{suffix}");
+    match trace_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(fname),
+        _ => PathBuf::from(fname),
+    }
+}
+
+fn derive_stats_download_name(stats_json_path: Option<&str>, input_label: &str) -> String {
+    if let Some(sp) = stats_json_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = sp.rsplit(['/', '\\']).next().unwrap_or(sp).trim();
+        let clean: String = base
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\r' | '\n'))
+            .collect();
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    let trimmed = input_label.trim();
+    if trimmed.is_empty() {
+        "nfi_stats.json".to_string()
+    } else {
+        format!("{}_stats.json", extract_file_stem(trimmed))
+    }
+}
+
 fn header(name: &str, val: &str) -> Header {
     Header::from_bytes(name.as_bytes(), val.as_bytes()).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_picked_path;
+    use super::{
+        derive_output_path, derive_stats_download_name, is_generated_output_name, parse_picked_path,
+    };
+    use std::path::Path;
 
     #[test]
     fn test_parse_picked_path_ignores_warning_noise() {
@@ -938,5 +1019,26 @@ mod tests {
         );
         assert_eq!(parse_picked_path("[WARNING] Ignore caches\n"), None);
         assert_eq!(parse_picked_path("@@NFI_PATH@@   \n"), None);
+    }
+
+    #[test]
+    fn test_auto_naming_helpers() {
+        assert_eq!(
+            derive_output_path(Path::new("/data/run1/my_trace.txt"), "_nfi_cmds.csv"),
+            Path::new("/data/run1/my_trace_nfi_cmds.csv")
+        );
+        assert_eq!(
+            derive_stats_download_name(None, "C:\\traces\\burst_01.csv"),
+            "burst_01_stats.json"
+        );
+        assert_eq!(
+            derive_stats_download_name(Some("/tmp/custom.json"), "/tmp/a.txt"),
+            "custom.json"
+        );
+        assert!(is_generated_output_name("my_trace_nfi_cmds.csv"));
+        assert!(is_generated_output_name("my_trace_nfi_cmds_seg_000.csv"));
+        assert!(is_generated_output_name("my_trace_stats.json"));
+        assert!(is_generated_output_name("out_nfi_cmds.csv"));
+        assert!(!is_generated_output_name("ufs-host-trace.txt"));
     }
 }
