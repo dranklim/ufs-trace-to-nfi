@@ -448,6 +448,7 @@ fn save_profile(root_dir: &Path, req: &SaveProfileReq) -> Result<PathBuf> {
     Ok(target)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_picked_path(raw: &str) -> Option<String> {
     const SENTINEL: &str = "@@NFI_PATH@@";
     raw.lines()
