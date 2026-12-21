@@ -475,7 +475,7 @@
       <div class="grid-3" style="margin-bottom:8px;">
         <div><label>Planes/Die</label><input type="number" id="qPlane" min="1" max="16" onchange="syncQuickToToml('planes_per_die', this.value)" /></div>
         <div><label>Blocks/Pl</label><input type="number" id="qBlk" min="1" max="262144" onchange="syncQuickToToml('blocks_per_plane', this.value)" /></div>
-        <div><label>WLs/Block</label><input type="number" id="qWl" min="1" max="262144" onchange="syncQuickToToml('wls_per_block', this.value)" /></div>
+        <div><label>Pages/Block</label><input type="number" id="qPages" min="1" max="1048576" onchange="syncQuickToToml('pages_per_block', this.value)" /></div>
       </div>
       <div class="grid-2" style="margin-bottom:8px;">
         <div>
@@ -721,7 +721,7 @@ function loadProfileIntoEditor(p) {
     document.getElementById('qDie').value = p.config.nand.dies_per_ce;
     document.getElementById('qPlane').value = p.config.nand.planes_per_die;
     document.getElementById('qBlk').value = p.config.nand.blocks_per_plane;
-    document.getElementById('qWl').value = p.config.nand.wls_per_block;
+    document.getElementById('qPages').value = p.config.nand.pages_per_block;
     document.getElementById('qReadMode').value = p.config.ftl.read_mode;
     document.getElementById('qColdPolicy').value = p.config.ftl.cold_read_policy;
     document.getElementById('qErase').checked = !!p.config.ftl.erase_on_new_block;
@@ -785,7 +785,7 @@ async function validateToml() {
   const el = document.getElementById('tomlMsg');
   if (data.ok) {
     el.style.color = '#6ee7b7';
-    el.textContent = `✓ 配置校验通过 (${data.config.profile.name})`;
+    el.textContent = `✓ 配置校验通过 (${data.config.profile.name} · ${data.config.nand.pages_per_block} pages / ${data.total_wls ?? '-'} WLs)`;
     loadProfileIntoEditor({ toml_raw, config: data.config, parse_error: null });
   } else {
     el.style.color = '#fca5a5';

@@ -157,21 +157,17 @@ pub struct Page2WlTable {
 }
 
 impl Page2WlTable {
-    pub fn from_config(cfg: &Page2WlRuleConfig) -> Result<Self> {
-        let seg_count = cfg.page2wl_seg.len();
-        if seg_count == 0 || seg_count > MAX_PAGE2WL_SEGMENTS {
-            return Err(CoreError::Config(format!(
-                "invalid page2wl segment count: {seg_count}"
-            )));
-        }
+    pub fn from_config(name: &str, cfg: &Page2WlRuleConfig, pages_per_block: u32) -> Result<Self> {
+        let compiled = cfg.compile(name, pages_per_block)?;
+        let seg_count = compiled.page2wl_seg.len();
 
         let mut page2wl_seg = [0u32; MAX_PAGE2WL_SEGMENTS];
         let mut wltype_seg = [0u32; MAX_PAGE2WL_SEGMENTS];
         let mut wltype_list = [0u8; MAX_PAGE2WL_SEGMENTS];
 
-        page2wl_seg[..seg_count].copy_from_slice(&cfg.page2wl_seg);
-        wltype_seg[..seg_count].copy_from_slice(&cfg.wltype_seg);
-        wltype_list[..seg_count].copy_from_slice(&cfg.wltype_list);
+        page2wl_seg[..seg_count].copy_from_slice(&compiled.page2wl_seg);
+        wltype_seg[..seg_count].copy_from_slice(&compiled.wltype_seg);
+        wltype_list[..seg_count].copy_from_slice(&compiled.wltype_list);
 
         Ok(Self {
             blk_type_id: cfg.blk_type_id,
@@ -222,8 +218,8 @@ pub struct PageTranslator {
 impl PageTranslator {
     pub fn from_config(cfg: &SimConfig) -> Result<Self> {
         let mut by_blk_type = HashMap::new();
-        for rule in cfg.nand.page2wl_rules.values() {
-            let table = Page2WlTable::from_config(rule)?;
+        for (name, rule) in &cfg.nand.page2wl_rules {
+            let table = Page2WlTable::from_config(name, rule, cfg.nand.pages_per_block)?;
             by_blk_type.insert(table.blk_type_id, table);
         }
         Ok(Self {

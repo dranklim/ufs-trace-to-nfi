@@ -51,7 +51,8 @@ pub struct NandConfig {
     pub dies_per_ce: u16,
     pub planes_per_die: u16,
     pub blocks_per_plane: u32,
-    pub wls_per_block: u32,
+    /// Exact total linear pages per block (single source of truth; replaces fixed `wls_per_block`).
+    pub pages_per_block: u32,
     pub page_size_kb: u16,
     pub mapping_unit_kb: u16,
     #[serde(default = "default_blk_type_name")]
@@ -63,12 +64,170 @@ fn default_blk_type_name() -> String {
     "tlc_default".to_string()
 }
 
+/// WL density type accepted in TOML `segments` (string `"SLC"|"MLC"|"TLC"|"QLC"` or integer `0..=3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum WlTypeSpec {
+    Code(u8),
+    Name(WlTypeName),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum WlTypeName {
+    #[serde(alias = "slc", alias = "Slc")]
+    SLC,
+    #[serde(alias = "mlc", alias = "Mlc")]
+    MLC,
+    #[serde(alias = "tlc", alias = "Tlc")]
+    TLC,
+    #[serde(alias = "qlc", alias = "Qlc")]
+    QLC,
+}
+
+impl WlTypeSpec {
+    pub fn to_code(self) -> Result<u8> {
+        let code = match self {
+            Self::Code(v) => v,
+            Self::Name(WlTypeName::SLC) => 0,
+            Self::Name(WlTypeName::MLC) => 1,
+            Self::Name(WlTypeName::TLC) => 2,
+            Self::Name(WlTypeName::QLC) => 3,
+        };
+        if code > 3 {
+            return Err(CoreError::Config(format!(
+                "invalid wl_type {code} (expected 0=SLC, 1=MLC, 2=TLC, 3=QLC)"
+            )));
+        }
+        Ok(code)
+    }
+}
+
+/// Intuitive half-open page range `[start_page, end_page)` mapped to one WL density type.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PageRangeSegment {
+    pub start_page: u32,
+    pub end_page: u32,
+    pub wl_type: WlTypeSpec,
+}
+
+/// Block page-to-WL mapping rule. Supports two mutually exclusive configuration styles:
+/// 1. Explicit page ranges (`segments = [{ start_page = 0, end_page = 12, wl_type = "TLC" }, ...]`)
+/// 2. Firmware-style arrays (`page2wl_seg`, `wltype_seg`, `wltype_list`)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Page2WlRuleConfig {
     pub blk_type_id: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<PageRangeSegment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page2wl_seg: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wltype_seg: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wltype_list: Option<Vec<u8>>,
+}
+
+/// Compiled, validated 32-segment page-to-WL mapping arrays.
+#[derive(Debug, Clone)]
+pub struct CompiledPage2WlRule {
     pub page2wl_seg: Vec<u32>,
     pub wltype_seg: Vec<u32>,
     pub wltype_list: Vec<u8>,
+    pub total_wls: u32,
+}
+
+impl Page2WlRuleConfig {
+    /// Compile either `segments` or `(page2wl_seg, wltype_seg, wltype_list)` into validated
+    /// parallel rule arrays and derived `total_wls`.
+    pub fn compile(&self, name: &str, pages_per_block: u32) -> Result<CompiledPage2WlRule> {
+        let has_segments = self.segments.is_some();
+        let has_arrays =
+            self.page2wl_seg.is_some() || self.wltype_seg.is_some() || self.wltype_list.is_some();
+
+        if has_segments && has_arrays {
+            return Err(CoreError::Config(format!(
+                "page2wl_rules.{name}: specify either 'segments' or 'page2wl_seg/wltype_seg/wltype_list', not both"
+            )));
+        }
+
+        let (p_seg, w_seg, w_list) = if let Some(ref segs) = self.segments {
+            if segs.is_empty() || segs.len() > MAX_PAGE2WL_SEGMENTS {
+                return Err(CoreError::Config(format!(
+                    "page2wl_rules.{name}: segment count {} must be in 1..={MAX_PAGE2WL_SEGMENTS}",
+                    segs.len()
+                )));
+            }
+            let mut p_seg = Vec::with_capacity(segs.len());
+            let mut w_seg = Vec::with_capacity(segs.len());
+            let mut w_list = Vec::with_capacity(segs.len());
+            let mut expected_page = 0u32;
+            let mut cur_wl = 0u32;
+
+            for (i, seg) in segs.iter().enumerate() {
+                if seg.start_page != expected_page {
+                    return Err(CoreError::Config(format!(
+                        "page2wl_rules.{name}.segments[{i}]: start_page ({}) must equal {expected_page} (contiguous starting from 0)",
+                        seg.start_page
+                    )));
+                }
+                if seg.end_page <= seg.start_page {
+                    return Err(CoreError::Config(format!(
+                        "page2wl_rules.{name}.segments[{i}]: end_page ({}) must be > start_page ({})",
+                        seg.end_page, seg.start_page
+                    )));
+                }
+                let wt = seg.wl_type.to_code()?;
+                let span = seg.end_page - seg.start_page;
+                let ppw = wt as u32 + 1;
+                if !span.is_multiple_of(ppw) {
+                    return Err(CoreError::Config(format!(
+                        "page2wl_rules.{name}.segments[{i}]: page span ({span}) is not divisible by wl_type+1 ({ppw})"
+                    )));
+                }
+                p_seg.push(seg.start_page);
+                w_seg.push(cur_wl);
+                w_list.push(wt);
+                expected_page = seg.end_page;
+                cur_wl += span / ppw;
+            }
+
+            if expected_page != pages_per_block {
+                return Err(CoreError::Config(format!(
+                    "page2wl_rules.{name}: final segment end_page ({expected_page}) must equal nand.pages_per_block ({pages_per_block})"
+                )));
+            }
+            return Ok(CompiledPage2WlRule {
+                page2wl_seg: p_seg,
+                wltype_seg: w_seg,
+                wltype_list: w_list,
+                total_wls: cur_wl,
+            });
+        } else {
+            let p = self.page2wl_seg.clone().ok_or_else(|| {
+                CoreError::Config(format!(
+                    "page2wl_rules.{name}: missing 'segments' or 'page2wl_seg'"
+                ))
+            })?;
+            let w = self.wltype_seg.clone().ok_or_else(|| {
+                CoreError::Config(format!(
+                    "page2wl_rules.{name}: missing 'wltype_seg'"
+                ))
+            })?;
+            let l = self.wltype_list.clone().ok_or_else(|| {
+                CoreError::Config(format!(
+                    "page2wl_rules.{name}: missing 'wltype_list'"
+                ))
+            })?;
+            (p, w, l)
+        };
+
+        let total_wls = validate_page2wl_arrays(name, &p_seg, &w_seg, &w_list, pages_per_block)?;
+        Ok(CompiledPage2WlRule {
+            page2wl_seg: p_seg,
+            wltype_seg: w_seg,
+            wltype_list: w_list,
+            total_wls,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -228,7 +387,7 @@ impl SimConfig {
             || n.dies_per_ce == 0
             || n.planes_per_die == 0
             || n.blocks_per_plane == 0
-            || n.wls_per_block == 0
+            || n.pages_per_block == 0
         {
             return Err(CoreError::Config(
                 "all NAND geometry counts must be > 0".into(),
@@ -262,9 +421,9 @@ impl SimConfig {
                 self.units_per_page()
             )));
         }
-        if n.wls_per_block.saturating_mul(4) > (1 << 20) {
+        if n.pages_per_block > (1 << 20) {
             return Err(CoreError::Config(
-                "wls_per_block exceeds 20-bit GPPA page address space".into(),
+                "pages_per_block exceeds 20-bit GPPA page address space (max 1048576)".into(),
             ));
         }
 
@@ -289,7 +448,7 @@ impl SimConfig {
                     rule.blk_type_id, rule_name
                 )));
             }
-            validate_page2wl_rule(rule_name, rule, n.wls_per_block)?;
+            validate_page2wl_rule(rule_name, rule, n.pages_per_block)?;
         }
 
         // Validate required NAND opcode templates are non-empty
@@ -352,68 +511,98 @@ impl SimConfig {
     pub fn default_blk_type_id(&self) -> u8 {
         self.nand.page2wl_rules[&self.nand.default_blk_type].blk_type_id
     }
+
+    /// Total logical WLs in a block derived from the default `page2wl_rules` entry.
+    pub fn default_total_wls(&self) -> Result<u32> {
+        let name = &self.nand.default_blk_type;
+        let rule = self.nand.page2wl_rules.get(name).ok_or_else(|| {
+            CoreError::Config(format!("default_blk_type '{name}' not found"))
+        })?;
+        Ok(rule.compile(name, self.nand.pages_per_block)?.total_wls)
+    }
 }
 
 pub fn validate_page2wl_rule(
     name: &str,
     rule: &Page2WlRuleConfig,
-    wls_per_block: u32,
+    pages_per_block: u32,
 ) -> Result<()> {
-    let n = rule.page2wl_seg.len();
+    let _ = rule.compile(name, pages_per_block)?;
+    Ok(())
+}
+
+pub fn validate_page2wl_arrays(
+    name: &str,
+    page2wl_seg: &[u32],
+    wltype_seg: &[u32],
+    wltype_list: &[u8],
+    pages_per_block: u32,
+) -> Result<u32> {
+    let n = page2wl_seg.len();
     if n == 0 || n > MAX_PAGE2WL_SEGMENTS {
         return Err(CoreError::Config(format!(
             "page2wl_rules.{name}: segment count {n} must be in 1..={MAX_PAGE2WL_SEGMENTS}"
         )));
     }
-    if rule.wltype_seg.len() != n || rule.wltype_list.len() != n {
+    if wltype_seg.len() != n || wltype_list.len() != n {
         return Err(CoreError::Config(format!(
             "page2wl_rules.{name}: page2wl_seg, wltype_seg, wltype_list must have equal length"
         )));
     }
-    if rule.page2wl_seg[0] != 0 || rule.wltype_seg[0] != 0 {
+    if page2wl_seg[0] != 0 || wltype_seg[0] != 0 {
         return Err(CoreError::Config(format!(
             "page2wl_rules.{name}: first segment must start at page 0 and wl 0"
         )));
     }
-    for (i, &wt) in rule.wltype_list.iter().enumerate() {
+    for (i, &wt) in wltype_list.iter().enumerate() {
         if wt > 3 {
             return Err(CoreError::Config(format!(
                 "page2wl_rules.{name}: invalid wl_type {wt} at seg {i} (expected 0=SLC..3=QLC)"
             )));
         }
-        if rule.wltype_seg[i] >= wls_per_block {
+        if page2wl_seg[i] >= pages_per_block {
             return Err(CoreError::Config(format!(
-                "page2wl_rules.{name}: wltype_seg[{i}] ({}) must be < wls_per_block ({wls_per_block})",
-                rule.wltype_seg[i]
+                "page2wl_rules.{name}: page2wl_seg[{i}] ({}) must be < pages_per_block ({pages_per_block})",
+                page2wl_seg[i]
             )));
         }
     }
     for i in 0..(n - 1) {
-        let p_cur = rule.page2wl_seg[i];
-        let p_next = rule.page2wl_seg[i + 1];
+        let p_cur = page2wl_seg[i];
+        let p_next = page2wl_seg[i + 1];
         if p_next <= p_cur {
             return Err(CoreError::Config(format!(
                 "page2wl_rules.{name}: page2wl_seg must be strictly increasing at index {i}"
             )));
         }
         let delta_pages = p_next - p_cur;
-        let pages_per_wl = rule.wltype_list[i] as u32 + 1;
+        let pages_per_wl = wltype_list[i] as u32 + 1;
         if !delta_pages.is_multiple_of(pages_per_wl) {
             return Err(CoreError::Config(format!(
                 "page2wl_rules.{name}: segment {i} page span ({delta_pages}) not divisible by wl_type+1 ({pages_per_wl})"
             )));
         }
-        let expected_next_wl = rule.wltype_seg[i] + delta_pages / pages_per_wl;
-        if rule.wltype_seg[i + 1] != expected_next_wl {
+        let expected_next_wl = wltype_seg[i] + delta_pages / pages_per_wl;
+        if wltype_seg[i + 1] != expected_next_wl {
             return Err(CoreError::Config(format!(
                 "page2wl_rules.{name}: wltype_seg[{}] is {}, expected {}",
                 i + 1,
-                rule.wltype_seg[i + 1],
+                wltype_seg[i + 1],
                 expected_next_wl
             )));
         }
     }
-    Ok(())
+
+    // Validate the tail segment [page2wl_seg[last], pages_per_block)
+    let last = n - 1;
+    let tail_pages = pages_per_block - page2wl_seg[last];
+    let tail_ppw = wltype_list[last] as u32 + 1;
+    if !tail_pages.is_multiple_of(tail_ppw) {
+        return Err(CoreError::Config(format!(
+            "page2wl_rules.{name}: final segment page span ({tail_pages}) up to pages_per_block ({pages_per_block}) not divisible by wl_type+1 ({tail_ppw})"
+        )));
+    }
+    Ok(wltype_seg[last] + tail_pages / tail_ppw)
 }
 
 pub fn parse_u8_hex_or_dec(s: &str) -> Option<u8> {

@@ -33,7 +33,7 @@ struct WlPageLayout {
 /// 2. Packs 1 Die's full Multi-plane PU (`planes_per_die * pages_in_wl * units_per_page`).
 /// 3. Advances to the next parallel DieSlot according to `ftl.parallel_order`.
 /// 4. After all Dies in the Superblock finish this WL, advances `current_page_start += pages_in_wl`.
-/// 5. After `wl_idx + 1 >= wls_per_block`, rolls over to `superblock + 1` at `current_page_start = 0`.
+/// 5. After `current_page_start >= pages_per_block`, rolls over to `superblock + 1` at `current_page_start = 0`.
 pub struct SuperblockAllocator {
     die_slots: Vec<DieSlot>,
     erased_in_current_sb: Vec<bool>,
@@ -41,7 +41,7 @@ pub struct SuperblockAllocator {
     current_page_start: u32,
     next_die_idx: usize,
     max_write_blocks: u32,
-    wls_per_block: u32,
+    pages_per_block: u32,
     planes_per_die: u16,
     units_per_page: usize,
     wl_layouts: Vec<WlPageLayout>,
@@ -74,7 +74,7 @@ impl SuperblockAllocator {
         };
 
         let blk_type = cfg.default_blk_type_id();
-        let wl_layouts = build_wl_layouts(&translator, blk_type, cfg.nand.wls_per_block);
+        let wl_layouts = build_wl_layouts(&translator, blk_type, cfg.nand.pages_per_block);
         let first_p_per_wl = wl_layouts.first().map(|w| w.pages_in_wl).unwrap_or(3);
         let is_uniform = wl_layouts.iter().all(|w| w.pages_in_wl == first_p_per_wl);
         let cold_uniform_pages_per_wl = if is_uniform {
@@ -101,7 +101,7 @@ impl SuperblockAllocator {
             current_page_start: 0,
             next_die_idx: 0,
             max_write_blocks,
-            wls_per_block: cfg.nand.wls_per_block,
+            pages_per_block: cfg.nand.pages_per_block,
             planes_per_die: cfg.nand.planes_per_die,
             units_per_page: cfg.units_per_page(),
             wl_layouts,
@@ -160,12 +160,13 @@ impl SuperblockAllocator {
         self.next_die_idx += 1;
         if self.next_die_idx >= self.die_slots.len() {
             self.next_die_idx = 0;
-            if wl + 1 >= self.wls_per_block {
+            let next_page = self.current_page_start + pages_in_wl as u32;
+            if next_page >= self.pages_per_block {
                 self.current_page_start = 0;
                 self.current_sb += 1;
                 self.erased_in_current_sb.fill(false);
             } else {
-                self.current_page_start += pages_in_wl as u32;
+                self.current_page_start = next_page;
             }
         }
 
@@ -205,11 +206,11 @@ impl SuperblockAllocator {
             let slot = self.die_slots[die_idx];
             let wl_unit = die_unit / dies;
 
-            let wl_idx = (wl_unit % self.wls_per_block as u64) as usize;
+            let total_wls = self.wl_layouts.len() as u64;
+            let wl_idx = (wl_unit % total_wls) as usize;
             let page = self.wl_layouts[wl_idx].base_page + page_in_wl;
 
-            let block_off =
-                ((wl_unit / self.wls_per_block as u64) % self.cold_block_count as u64) as u32;
+            let block_off = ((wl_unit / total_wls) % self.cold_block_count as u64) as u32;
             (slot, plane, self.cold_block_base + block_off, page)
         } else {
             // Exact O(log WLs) bijective path for hybrid SLC/MLC/TLC/QLC blocks
@@ -264,11 +265,11 @@ impl SuperblockAllocator {
 fn build_wl_layouts(
     translator: &PageTranslator,
     blk_type: u8,
-    wls_per_block: u32,
+    pages_per_block: u32,
 ) -> Vec<WlPageLayout> {
-    let mut layouts = Vec::with_capacity(wls_per_block as usize);
+    let mut layouts = Vec::new();
     let mut page = 0u32;
-    for _ in 0..wls_per_block {
+    while page < pages_per_block {
         let resolved = translator.resolve(blk_type, page);
         let pages_in_wl = resolved.wl_type.pages_per_wl();
         layouts.push(WlPageLayout {

@@ -151,19 +151,20 @@ mod tests {
 
     #[test]
     fn test_page2wl_rule_single_and_hybrid_segments() {
-        // Hybrid block:
-        // seg 0: pages 0..8     -> 8 SLC WLs (wl 0..8), wl_type = 0 (1 page/WL)
-        // seg 1: pages 8..3080  -> 1024 TLC WLs (wl 8..1032), wl_type = 2 (3 pages/WL)
+        // Hybrid block using firmware-style arrays:
+        // seg 0: pages 0..8      -> 8 SLC WLs (wl 0..8), wl_type = 0 (1 page/WL)
+        // seg 1: pages 8..3080   -> 1024 TLC WLs (wl 8..1032), wl_type = 2 (3 pages/WL)
         // seg 2: pages 3080..3088 -> 2 QLC WLs (wl 1032..1034), wl_type = 3 (4 pages/WL)
-        // seg 3: pages 3088..   -> MLC WLs (wl 1034..), wl_type = 1 (2 pages/WL)
+        // seg 3: pages 3088..3096 -> 4 MLC WLs (wl 1034..1038), wl_type = 1 (2 pages/WL)
         let rule = Page2WlRuleConfig {
             blk_type_id: 1,
-            page2wl_seg: vec![0, 8, 3080, 3088],
-            wltype_seg: vec![0, 8, 1032, 1034],
-            wltype_list: vec![0, 2, 3, 1],
+            segments: None,
+            page2wl_seg: Some(vec![0, 8, 3080, 3088]),
+            wltype_seg: Some(vec![0, 8, 1032, 1034]),
+            wltype_list: Some(vec![0, 2, 3, 1]),
         };
-        validate_page2wl_rule("hybrid", &rule, 2048).expect("hybrid rule should be valid");
-        let tbl = Page2WlTable::from_config(&rule).unwrap();
+        validate_page2wl_rule("hybrid", &rule, 3096).expect("hybrid rule should be valid");
+        let tbl = Page2WlTable::from_config("hybrid", &rule, 3096).unwrap();
 
         let p0 = tbl.resolve(0);
         assert_eq!((p0.wl_type, p0.wl_idx, p0.page_offset), (WlType::Slc, 0, 0));
@@ -194,20 +195,59 @@ mod tests {
     fn test_page2wl_rule_rejects_inconsistent_wl_seg() {
         let bad_rule = Page2WlRuleConfig {
             blk_type_id: 2,
-            page2wl_seg: vec![0, 8],
-            wltype_seg: vec![0, 9], // should be 8
-            wltype_list: vec![0, 2],
+            segments: None,
+            page2wl_seg: Some(vec![0, 8]),
+            wltype_seg: Some(vec![0, 9]), // should be 8
+            wltype_list: Some(vec![0, 2]),
         };
-        assert!(validate_page2wl_rule("bad", &bad_rule, 1024).is_err());
+        assert!(validate_page2wl_rule("bad", &bad_rule, 3080).is_err());
 
-        // Segment WL index >= wls_per_block must be rejected
+        // Segment start page >= pages_per_block must be rejected
         let oob_rule = Page2WlRuleConfig {
             blk_type_id: 3,
-            page2wl_seg: vec![0, 3000],
-            wltype_seg: vec![0, 1000],
-            wltype_list: vec![2, 0],
+            segments: None,
+            page2wl_seg: Some(vec![0, 3000]),
+            wltype_seg: Some(vec![0, 1000]),
+            wltype_list: Some(vec![2, 0]),
         };
-        assert!(validate_page2wl_rule("oob", &oob_rule, 1000).is_err());
+        assert!(validate_page2wl_rule("oob", &oob_rule, 3000).is_err());
+
+        // Tail span not divisible by wl_type+1 must be rejected
+        let bad_tail = Page2WlRuleConfig {
+            blk_type_id: 4,
+            segments: None,
+            page2wl_seg: Some(vec![0]),
+            wltype_seg: Some(vec![0]),
+            wltype_list: Some(vec![2]), // TLC requires multiple of 3
+        };
+        assert!(validate_page2wl_rule("bad_tail", &bad_tail, 10).is_err());
+    }
+
+    #[test]
+    fn test_qlc_with_tlc_edge_wl_segments_config() {
+        let mut toml_str = sample_toml().to_string();
+        toml_str = toml_str.replace("pages_per_block = 3072", "pages_per_block = 20");
+        toml_str = toml_str.replace(
+            "segments = [\n  { start_page = 0, end_page = 3072, wl_type = \"TLC\" },\n]",
+            "segments = [\n  { start_page = 0, end_page = 6, wl_type = \"TLC\" },\n  { start_page = 6, end_page = 14, wl_type = \"QLC\" },\n  { start_page = 14, end_page = 20, wl_type = \"TLC\" },\n]",
+        );
+        let cfg = SimConfig::from_toml_str(&toml_str).expect("QLC+TLC edge WL config should parse");
+        // 2 TLC WLs (6 pages) + 2 QLC WLs (8 pages) + 2 TLC WLs (6 pages) = 6 WLs / 20 pages
+        assert_eq!(cfg.default_total_wls().unwrap(), 6);
+
+        let tr = nfi::addr::PageTranslator::from_config(&cfg).unwrap();
+        let p0 = tr.resolve(0, 0);
+        assert_eq!((p0.wl_type, p0.wl_idx, p0.page_offset), (WlType::Tlc, 0, 0));
+        let p5 = tr.resolve(0, 5);
+        assert_eq!((p5.wl_type, p5.wl_idx, p5.page_offset), (WlType::Tlc, 1, 2));
+        let p6 = tr.resolve(0, 6);
+        assert_eq!((p6.wl_type, p6.wl_idx, p6.page_offset), (WlType::Qlc, 2, 0));
+        let p13 = tr.resolve(0, 13);
+        assert_eq!((p13.wl_type, p13.wl_idx, p13.page_offset), (WlType::Qlc, 3, 3));
+        let p14 = tr.resolve(0, 14);
+        assert_eq!((p14.wl_type, p14.wl_idx, p14.page_offset), (WlType::Tlc, 4, 0));
+        let p19 = tr.resolve(0, 19);
+        assert_eq!((p19.wl_type, p19.wl_idx, p19.page_offset), (WlType::Tlc, 5, 2));
     }
 
     #[test]
@@ -371,22 +411,23 @@ send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
     #[test]
     fn test_hybrid_page2wl_allocator_and_superblock_rollover() {
         let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
-        // Tiny hybrid block: 1 CH, 1 CE, 1 Die, 2 Planes, 2 WLs/block:
-        // WL 0 = SLC (1 page/WL -> PU = 2*1*4 = 8 units = 32KB)
-        // WL 1 = TLC (3 pages/WL -> PU = 2*3*4 = 24 units = 96KB)
+        // Tiny hybrid block: 1 CH, 1 CE, 1 Die, 2 Planes, 4 pages/block:
+        // WL 0 = SLC (page 0 -> PU = 2*1*4 = 8 units = 32KB)
+        // WL 1 = TLC (pages 1..3 -> PU = 2*3*4 = 24 units = 96KB)
         cfg.nand.channels = 1;
         cfg.nand.ces_per_channel = 1;
         cfg.nand.dies_per_ce = 1;
         cfg.nand.planes_per_die = 2;
-        cfg.nand.wls_per_block = 2;
+        cfg.nand.pages_per_block = 4;
         cfg.nand.blocks_per_plane = 4;
         cfg.nand.page2wl_rules.insert(
             "tlc_default".into(),
             Page2WlRuleConfig {
                 blk_type_id: 0,
-                page2wl_seg: vec![0, 1],
-                wltype_seg: vec![0, 1],
-                wltype_list: vec![0, 2],
+                segments: None,
+                page2wl_seg: Some(vec![0, 1]),
+                wltype_seg: Some(vec![0, 1]),
+                wltype_list: Some(vec![0, 2]),
             },
         );
 
@@ -573,23 +614,24 @@ send_line_index,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
     #[test]
     fn test_hybrid_cold_read_is_bijective_zero_aliasing() {
         let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
-        // Hybrid block: 1 CH, 1 CE, 1 Die, 2 Planes, 2 WLs/block:
-        // WL 0 = SLC (1 page/WL -> 2 pages/SB-WL)
-        // WL 1 = TLC (3 pages/WL -> 6 pages/SB-WL)
+        // Hybrid block: 1 CH, 1 CE, 1 Die, 2 Planes, 4 pages/block:
+        // WL 0 = SLC (page 0 -> 2 pages/SB-WL)
+        // WL 1 = TLC (pages 1..3 -> 6 pages/SB-WL)
         // Total unique 16KB pages per Superblock = 8
         cfg.nand.channels = 1;
         cfg.nand.ces_per_channel = 1;
         cfg.nand.dies_per_ce = 1;
         cfg.nand.planes_per_die = 2;
-        cfg.nand.wls_per_block = 2;
+        cfg.nand.pages_per_block = 4;
         cfg.nand.blocks_per_plane = 4;
         cfg.nand.page2wl_rules.insert(
             "tlc_default".into(),
             Page2WlRuleConfig {
                 blk_type_id: 0,
-                page2wl_seg: vec![0, 1],
-                wltype_seg: vec![0, 1],
-                wltype_list: vec![0, 2],
+                segments: None,
+                page2wl_seg: Some(vec![0, 1]),
+                wltype_seg: Some(vec![0, 1]),
+                wltype_list: Some(vec![0, 2]),
             },
         );
 

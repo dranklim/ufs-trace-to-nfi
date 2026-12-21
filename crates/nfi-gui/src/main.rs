@@ -259,11 +259,14 @@ fn handle_request(mut req: Request, state: Arc<AppState>) {
         (Method::Post, "/api/profiles/validate") => {
             match read_json::<ValidateProfileReq>(&mut req) {
                 Ok(body) => match SimConfig::from_toml_str(&body.toml_raw) {
-                    Ok(cfg) => respond_json(
-                        req,
-                        200,
-                        &serde_json::json!({ "ok": true, "config": cfg }),
-                    ),
+                    Ok(cfg) => {
+                        let total_wls = cfg.default_total_wls().unwrap_or(0);
+                        respond_json(
+                            req,
+                            200,
+                            &serde_json::json!({ "ok": true, "config": cfg, "total_wls": total_wls }),
+                        );
+                    }
                     Err(e) => respond_json(
                         req,
                         400,

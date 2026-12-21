@@ -146,18 +146,19 @@ ces_per_channel = 2       # [占位] 后续按板卡实际 CE 数修改
 dies_per_ce = 2           # [占位] 后续按板卡实际 Die 数修改
 planes_per_die = 6        # X4-9070 公开规格：6-Plane
 blocks_per_plane = 1024   # [占位] 后续按 Datasheet 修改
-wls_per_block = 1024      # [占位] 后续按 Datasheet 修改
+pages_per_block = 3072    # [占位] 每个 Block 精确总 Page 数（不假设所有 WL 页数相同）
 page_size_kb = 16         # X4-9070 公开规格：16KB
 mapping_unit_kb = 4
 default_blk_type = "tlc_default"
 
 # 基于规则的 GPPA.PAGE -> (wl_type, wl_idx, page_offset) 分段表（唯一真相源，最多 32 段）
-# wl_type: 0=SLC, 1=MLC, 2=TLC, 3=QLC
+# 推荐写法 A：segments 按 [start_page, end_page) 显式指定哪些 page 是 SLC/MLC/TLC/QLC（支持 edge WL）
+# 兼容写法 B：page2wl_seg / wltype_seg / wltype_list 固件数组（0=SLC, 1=MLC, 2=TLC, 3=QLC）
 [nand.page2wl_rules.tlc_default]
 blk_type_id = 0
-page2wl_seg = [0]         # [占位] 混合 Block 可填多段起始 page，如 [0, 8, 3080]
-wltype_seg  = [0]         # [占位] 对应各段起始 wl，如 [0, 8, 1032]
-wltype_list = [2]         # [占位] 对应各段 wl_type，如 [0, 2, 0]
+segments = [
+  { start_page = 0, end_page = 3072, wl_type = "TLC" },
+]
 
 [ftl]
 mode = "tlc_only"
@@ -269,7 +270,7 @@ erase_multiplane_last       = "60D0"
 - **`v0.1.1` 审计加固摘要**：
   - 修复混合 Block（SLC/TLC）冷读预映射页别名碰撞（升级为基于前缀和的 O(log WL) 严格双射映射）；
   - 修复超大范围 `UNMAP` 逐页遍历卡死问题（改为 chunk 粒度跳过未分配块 + 释放整块）；
-  - 强化 `page2wl_rules` 上界校验（`wltype_seg < wls_per_block`）、未列示 LUN 与显式偏移避让、CSV/TSV 自动识别分隔符及 `28h` 后缀 Opcode 解析；
+  - 强化 `page2wl_rules` 上界校验（尾段对齐 `pages_per_block`）、未列示 LUN 与显式偏移避让、CSV/TSV 自动识别分隔符及 `28h` 后缀 Opcode 解析；
   - 统计口径补齐：`first_touch` 首读分离、`bus_data_out_cmds` 独立对账、`wb_write_overwrite_4k_units`、`dropped_wb_4k_units`、`write_amplification`；
   - 验收结果：`cargo clippy --workspace --all-targets -- -D warnings` 零警告，`cargo test` **16/16 全部通过**，100 万行 `--release` 全量 CSV **0.90s**（Peak RSS **48.0 MB**），纯统计 **0.60s**（Peak RSS **47.7 MB**）。
 
@@ -287,7 +288,7 @@ erase_multiplane_last       = "60D0"
 | 序号 | 待补充项 | 填入位置 | 说明 |
 | :---: | :--- | :--- | :--- |
 | 1 | 实际板卡 `Channel / CE / Die` 数量 | `profiles/*.toml` -> `[nand]` | 决定并行宽度与 Superblock 大小 |
-| 2 | X4-9070 / X5-9070 精确 `blocks_per_plane`、`wls_per_block` | `profiles/*.toml` -> `[nand]` | 按颗粒 Datasheet 填写 |
+| 2 | X4-9070 / X5-9070 精确 `blocks_per_plane`、`pages_per_block` | `profiles/*.toml` -> `[nand]` | 按颗粒 Datasheet 填写（支持 edge WL 混合介质） |
 | 3 | 厂商专用 TLC / Multi-plane 指令前缀与 Cache Program 触发条件 | `profiles/*.toml` -> `[nfi.opcodes]` | 如 `01h/02h/03h`、`09h` 等，不需要可保持留空 |
 | 4 | 各 LUN 的容量与 GLPA 偏移规划 | `profiles/*.toml` -> `[trace.lun_offsets]` | 适配多 LUN 实际分区表 |
 | 5 | 下游 RTL / 仿真器 / 硬件测试平台专有激励格式 | `crates/nfi-core/src/export/` | 确定格式后实现对应 Exporter |
