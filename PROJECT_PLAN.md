@@ -288,6 +288,16 @@ erase_multiplane_last       = "60D0"
   3. 按命令行计槽位（每条输出行占 1 槽），`tPROG / tBERS` 仅挂在组尾 `8010 / 60D0` 上，完成后整组释放；启用时 CSV 末尾追加 `issue_us,done_us,fc_wait_us` 三列（关闭时保持 21 列向后兼容）。
   4. GUI 新增「5. NFI 流控与忙闲窗口」配置卡片、「NFI 流控与忙闲窗口分析」看板（全局水位、Die 阻塞/绕过、有效并行度与隐藏时间、CH 对比条、Per-Die 明细表）以及预览表时间列；CLI 新增 `--fc-*` 系列参数。
   5. **`v0.3.1` 补充 `HOST / FTL` 命令来源区分**：换块 `Erase` 与 `Dummy` 补零写归为 `FTL`，Host 读（含冷读）与用户数据写归为 `HOST`；输出 CSV 追加 `cmd_source` 列（关闭流控 22 列 / 启用流控 25 列），并在 `stats.json`、流控统计、GUI KPI、流控对比表与预览筛选器中独立展示。
+  6. **`v0.4.0` — FTL/NFI 双层流控（Per-Die 独立命令通道）**：FTL→NFI 按 Die 粒度建立独立 FIFO 通道（共 `CH × CE × Die` 个通道，默认每通道最大深度 `64` 行，满通道只反压该 Die，其他 Die 通道互不阻塞）；NFI 侧保留共享全局在飞上限（`256 / 512`）与可选单 Die 在飞上限（默认 `18`，`0` 为不限）；统计拆解 FTL 通道深度/阻塞/等待与 NFI 在飞/阻塞/等待，GUI 同步澄清 `HOST / FTL` 为同一流控池内的来源统计拆解。
+  7. **`v0.4.0` 修复与优化**：
+     - 超过 `MAX_PENDING_LOOKAHEAD` (2048) 时放宽 `limit` 主动推进 `now_us` 排空积压，确保 `use_send_time = false` 或同时间戳突发大 Trace 内存恒定；
+     - 物理 CH 总线改为严格空闲准入（`ch_bus_free_us[ch] <= now_us` 才发，空闲时刻纳入事件推进），并对 `sum_total_busy_us = sum_array_busy_us + sum_bus_busy_us` 与 `IntervalTracker` 口径严格对齐；
+     - `HOST / FTL` 来源统计将阻塞彻底拆为「通道阻塞 / NFI全局阻塞 / NFI单Die阻塞」三项精确计数；
+     - `CompletionEvent` 增加确定性排序键 `(done_us, ch, die_idx, seq_id)` 并复用 `candidates_buf`；
+     - GUI 将「Channel 并行条」与「Per-Die 10 列表格」改为上下全宽布局，表头改标「活跃窗口利用率」，注明「严格阻塞仅作用于 NFI 准入」，并在通道深度 / Die 上限小于单组 MP 写行数（默认 18）时在 CLI / GUI 温和告警。
+  8. **记录待后续讨论/规划的优化项**：
+     - `dispatch_to_die_channels` 当前使用 `blocked_dies: Vec<usize>` 线性查找 + `incoming.remove(i)` 中间搬移（Die 数很大或大突发下可能退化为 `O(N²)`），待详细讨论后再决定是否改为 `Vec<bool>` + 按 Die 分桶队列；
+     - 分段级（`Seg N`）独立流控统计与 CSV/预览表拆分暴露 `ftl_ch_wait_us` / `nfi_wait_us`（当前保持 CSV 25 列稳定）。
 
 ### Phase 4 — 超大 Trace 压测与扩展能力预留
 - **任务**：

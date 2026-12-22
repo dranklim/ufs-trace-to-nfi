@@ -119,11 +119,15 @@ struct Cli {
     #[arg(long)]
     fc_enable: bool,
 
-    /// Global in-flight NFI command limit across all Dies (e.g. 256 or 512)
+    /// Global in-flight NFI command limit across all Dies (NFI-side resource; e.g. 256 or 512)
     #[arg(long)]
     fc_global_cap: Option<usize>,
 
-    /// Per-Die in-flight NFI command limit (default 18)
+    /// Per-Die FTL->NFI command channel depth limit (FTL-side resource; default 64)
+    #[arg(long)]
+    fc_die_ch_depth: Option<usize>,
+
+    /// Optional per-Die in-flight NFI command limit (default 18; 0 disables extra per-Die cap)
     #[arg(long)]
     fc_die_cap: Option<usize>,
 
@@ -197,6 +201,10 @@ fn main() -> Result<()> {
         cfg.nfi.flow_control.max_global_cmds = cap;
         fc_overridden = true;
     }
+    if let Some(depth) = cli.fc_die_ch_depth {
+        cfg.nfi.flow_control.max_die_channel_depth = depth;
+        fc_overridden = true;
+    }
     if let Some(cap) = cli.fc_die_cap {
         cfg.nfi.flow_control.max_die_cmds = cap;
         fc_overridden = true;
@@ -239,6 +247,22 @@ fn main() -> Result<()> {
             .flow_control
             .validate()
             .context("invalid flow control configuration")?;
+    }
+    if cfg.nfi.flow_control.enabled {
+        let mp_prog_rows = (cfg.nand.planes_per_die as usize) * 3;
+        if cfg.nfi.flow_control.max_die_channel_depth < mp_prog_rows {
+            eprintln!(
+                "[WARN] max_die_channel_depth ({}) < single MP_PROG group size ({mp_prog_rows} rows); empty-queue guard prevents deadlock, but one MP write will fill the entire channel.",
+                cfg.nfi.flow_control.max_die_channel_depth
+            );
+        }
+        if cfg.nfi.flow_control.max_die_cmds > 0 && cfg.nfi.flow_control.max_die_cmds < mp_prog_rows
+        {
+            eprintln!(
+                "[WARN] max_die_cmds ({}) < single MP_PROG group size ({mp_prog_rows} rows); empty-Die guard prevents deadlock, but one MP write will fill the entire Die quota.",
+                cfg.nfi.flow_control.max_die_cmds
+            );
+        }
     }
 
     let stats = match cli.format {

@@ -565,8 +565,10 @@ impl SimStats {
         }
         if let Some(ref fc) = self.flow_control {
             out.push_str(&format!(
-                "Flow Control ({}, global_cap={}, die_cap={}, tR={}us, tPROG={}us, tBERS={}us):\n",
+                "Flow Control ({}, die_ch={}x{}, nfi_global_cap={}, nfi_die_cap={}, tR={}us, tPROG={}us, tBERS={}us):\n",
                 fc.timing_corner,
+                fc.num_die_channels,
+                fc.max_die_channel_depth,
                 fc.max_global_cmds,
                 fc.max_die_cmds,
                 fc.t_r_us,
@@ -574,33 +576,46 @@ impl SimStats {
                 fc.t_bers_us,
             ));
             out.push_str(&format!(
-                "  - wall={:.2} ms, active_busy={:.2} ms, sum_busy={:.2} ms, hidden={:.2} ms, parallelism={:.2}x\n",
+                "  - wall={:.2} ms, active_busy={:.2} ms, sum_busy={:.2} ms (array={:.2} ms, bus={:.2} ms), hidden={:.2} ms, parallelism={:.2}x\n",
                 fc.wall_duration_us / 1000.0,
                 fc.active_busy_span_us / 1000.0,
+                fc.sum_total_busy_us / 1000.0,
                 fc.sum_array_busy_us / 1000.0,
+                fc.sum_bus_busy_us / 1000.0,
                 fc.hidden_busy_us / 1000.0,
                 fc.effective_parallelism,
             ));
             out.push_str(&format!(
-                "  - peak_global={}/{}, global_stalls={}, die_stalls={}, bypassed_groups={}, max_wait={:.1} us\n",
+                "  - FTL die-ch: peak_total_depth={}, stalls={}, wait={:.2} ms\n",
+                fc.peak_total_ch_depth,
+                fc.ftl_ch_stall_count,
+                fc.ftl_ch_wait_us / 1000.0,
+            ));
+            out.push_str(&format!(
+                "  - NFI pool  : peak_global={}/{}, global_stalls={}, die_stalls={}, nfi_wait={:.2} ms, bypassed_groups={}, max_wait={:.1} us\n",
                 fc.peak_global_inflight,
                 fc.max_global_cmds,
                 fc.global_stall_count,
                 fc.die_stall_count,
+                fc.nfi_wait_us / 1000.0,
                 fc.bypassed_groups,
                 fc.max_wait_us,
             ));
             out.push_str(&format!(
-                "  - HOST: cmds={}, stalls={}, wait={:.2} ms, array_busy={:.2} ms\n",
+                "  - HOST: cmds={}, ch_stalls={}, global_stalls={}, die_stalls={}, wait={:.2} ms, array_busy={:.2} ms\n",
                 fc.host.issued_cmds,
-                fc.host.stall_count,
+                fc.host.ch_stall_count,
+                fc.host.global_stall_count,
+                fc.host.die_stall_count,
                 fc.host.wait_us / 1000.0,
                 fc.host.sum_array_busy_us / 1000.0,
             ));
             out.push_str(&format!(
-                "  - FTL : cmds={}, stalls={}, wait={:.2} ms, array_busy={:.2} ms\n",
+                "  - FTL : cmds={}, ch_stalls={}, global_stalls={}, die_stalls={}, wait={:.2} ms, array_busy={:.2} ms\n",
                 fc.ftl.issued_cmds,
-                fc.ftl.stall_count,
+                fc.ftl.ch_stall_count,
+                fc.ftl.global_stall_count,
+                fc.ftl.die_stall_count,
                 fc.ftl.wait_us / 1000.0,
                 fc.ftl.sum_array_busy_us / 1000.0,
             ));

@@ -35,10 +35,14 @@ pub struct FlowControlConfig {
     /// Enable flow-control & busy/idle window scheduling (default false for pure logical mode).
     #[serde(default)]
     pub enabled: bool,
-    /// Global in-flight NFI command limit across all Dies (default 256, max typical 512).
+    /// Global in-flight NFI command limit across all Dies (NFI-side resource; default 256, max typical 512).
     #[serde(default = "default_max_global_cmds")]
     pub max_global_cmds: usize,
-    /// Per-Die in-flight NFI command limit (default 18).
+    /// Per-Die FTL->NFI command channel queue depth limit (FTL-side resource; default 64).
+    /// Total Die channels = channels * ces_per_channel * dies_per_ce.
+    #[serde(default = "default_max_die_channel_depth")]
+    pub max_die_channel_depth: usize,
+    /// Optional per-Die in-flight NFI command limit (default 18; set 0 to disable extra per-Die NFI cap).
     #[serde(default = "default_max_die_cmds")]
     pub max_die_cmds: usize,
     /// Bypass a full Die to issue commands targeting other ready Dies (preserves per-Die FIFO).
@@ -82,6 +86,9 @@ pub struct FlowControlConfig {
 fn default_max_global_cmds() -> usize {
     256
 }
+fn default_max_die_channel_depth() -> usize {
+    64
+}
 fn default_max_die_cmds() -> usize {
     18
 }
@@ -112,6 +119,7 @@ impl Default for FlowControlConfig {
         Self {
             enabled: false,
             max_global_cmds: default_max_global_cmds(),
+            max_die_channel_depth: default_max_die_channel_depth(),
             max_die_cmds: default_max_die_cmds(),
             bypass_blocked_die: true,
             timing_corner: TimingCorner::Typical,
@@ -160,9 +168,9 @@ impl FlowControlConfig {
                 "nfi.flow_control.max_global_cmds must be > 0".into(),
             ));
         }
-        if self.max_die_cmds == 0 {
+        if self.max_die_channel_depth == 0 {
             return Err(CoreError::Config(
-                "nfi.flow_control.max_die_cmds must be > 0".into(),
+                "nfi.flow_control.max_die_channel_depth must be > 0".into(),
             ));
         }
         for (name, val) in [
@@ -201,8 +209,12 @@ pub struct ChannelFcStats {
 pub struct DieFcStats {
     pub die_label: String,
     pub issued_cmds: u64,
+    pub peak_ch_depth: usize,
+    pub ch_stall_count: u64,
+    pub ch_wait_us: f64,
     pub peak_inflight: usize,
     pub stall_count: u64,
+    pub nfi_wait_us: f64,
     pub wait_us: f64,
     pub active_busy_us: f64,
     pub sum_array_busy_us: f64,
@@ -212,7 +224,9 @@ pub struct DieFcStats {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct SourceFcStats {
     pub issued_cmds: u64,
-    pub stall_count: u64,
+    pub ch_stall_count: u64,
+    pub global_stall_count: u64,
+    pub die_stall_count: u64,
     pub wait_us: f64,
     pub sum_array_busy_us: f64,
 }
@@ -221,6 +235,12 @@ pub struct SourceFcStats {
 pub struct FlowControlStats {
     pub enabled: bool,
     pub timing_corner: String,
+    pub num_die_channels: usize,
+    pub max_die_channel_depth: usize,
+    pub peak_total_ch_depth: usize,
+    pub ftl_ch_stall_count: u64,
+    pub ftl_ch_wait_us: f64,
+    pub nfi_wait_us: f64,
     pub max_global_cmds: usize,
     pub max_die_cmds: usize,
     pub bypass_blocked_die: bool,
@@ -234,6 +254,8 @@ pub struct FlowControlStats {
     pub wall_duration_us: f64,
     pub active_busy_span_us: f64,
     pub sum_array_busy_us: f64,
+    pub sum_bus_busy_us: f64,
+    pub sum_total_busy_us: f64,
     pub hidden_busy_us: f64,
     pub effective_parallelism: f64,
     pub peak_global_inflight: usize,
@@ -253,6 +275,7 @@ struct CompletionEvent {
     done_us: f64,
     ch: usize,
     die_idx: usize,
+    seq_id: u64,
     slots: usize,
 }
 
@@ -261,6 +284,7 @@ impl PartialEq for CompletionEvent {
         self.done_us.total_cmp(&other.done_us) == Ordering::Equal
             && self.ch == other.ch
             && self.die_idx == other.die_idx
+            && self.seq_id == other.seq_id
             && self.slots == other.slots
     }
 }
@@ -275,19 +299,27 @@ impl PartialOrd for CompletionEvent {
 
 impl Ord for CompletionEvent {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse order for min-heap
-        other.done_us.total_cmp(&self.done_us)
+        // Reverse order for deterministic min-heap: earliest done_us, then (ch, die_idx, seq_id).
+        other
+            .done_us
+            .total_cmp(&self.done_us)
+            .then_with(|| other.ch.cmp(&self.ch))
+            .then_with(|| other.die_idx.cmp(&self.die_idx))
+            .then_with(|| other.seq_id.cmp(&self.seq_id))
     }
 }
 
 struct PendingGroup {
+    first_seq_id: u64,
     ch: usize,
     die_idx: usize,
     source: CmdSource,
     arrival_us: f64,
+    ch_enter_us: f64,
     op_busy_us: f64,
     bus_xfer_us: f64,
     cmds: Vec<NfiCommand>,
+    saw_ch_stall: bool,
     saw_global_stall: bool,
     saw_die_stall: bool,
 }
@@ -321,11 +353,16 @@ impl IntervalTracker {
     }
 }
 
-/// Streaming NFI active flow-control & simplified busy/idle window scheduler.
+/// Streaming two-stage FTL <-> NFI active flow-control & busy/idle window scheduler.
 ///
-/// Models:
-/// - Global in-flight command cap (`max_global_cmds`, e.g. 256 / 512)
-/// - Per-Die in-flight command cap (`max_die_cmds`, default 18)
+/// Stage 1 — FTL-side per-Die command channels:
+/// - One independent FIFO channel per Die (`channels * ces_per_channel * dies_per_ce`)
+/// - Each Die channel has configurable max depth (`max_die_channel_depth`, default 64 rows)
+/// - Full Die channel only backpressures that Die; other Die channels remain unblocked
+///
+/// Stage 2 — NFI-side shared resources & physical NAND buses:
+/// - Global in-flight command cap across all Dies (`max_global_cmds`, e.g. 256 / 512)
+/// - Optional per-Die in-flight cap (`max_die_cmds`, default 18; 0 disables extra cap)
 /// - Parallel per-Channel command/data buses (e.g. CH0 and CH1 fully independent)
 /// - Same-Channel multi-Die interleave hiding `tR / tPROG / tBERS` array busy windows
 /// - Atomic `mp_group_id` staging: every NFI row occupies 1 slot, while `tPROG`/`tBERS`
@@ -349,11 +386,19 @@ pub struct FlowControlExporter<E: NfiExporter> {
     ch_bus_free_us: Vec<f64>,
     ch_intervals: Vec<IntervalTracker>,
     ch_stats: Vec<ChannelFcStats>,
+    die_channels: Vec<VecDeque<PendingGroup>>,
+    die_ch_depth: Vec<usize>,
+    total_ch_depth: usize,
+    peak_total_ch_depth: usize,
+    ftl_ch_stall_count: u64,
+    ftl_ch_wait_us: f64,
+    nfi_wait_us: f64,
     die_inflight: Vec<usize>,
     die_intervals: Vec<IntervalTracker>,
     die_stats: Vec<DieFcStats>,
     staging_groups: HashMap<u64, Vec<NfiCommand>>,
-    pending: VecDeque<PendingGroup>,
+    incoming: VecDeque<PendingGroup>,
+    candidates_buf: Vec<(u64, usize)>,
     heap: BinaryHeap<CompletionEvent>,
     peak_global_inflight: usize,
     global_stall_count: u64,
@@ -362,6 +407,7 @@ pub struct FlowControlExporter<E: NfiExporter> {
     max_wait_us: f64,
     bypassed_groups: u64,
     sum_array_busy_us: f64,
+    sum_bus_busy_us: f64,
     host_fc: SourceFcStats,
     ftl_fc: SourceFcStats,
 }
@@ -415,11 +461,19 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             ch_bus_free_us: vec![0.0; channels],
             ch_intervals: (0..channels).map(|_| IntervalTracker::default()).collect(),
             ch_stats,
+            die_channels: (0..total_dies).map(|_| VecDeque::new()).collect(),
+            die_ch_depth: vec![0; total_dies],
+            total_ch_depth: 0,
+            peak_total_ch_depth: 0,
+            ftl_ch_stall_count: 0,
+            ftl_ch_wait_us: 0.0,
+            nfi_wait_us: 0.0,
             die_inflight: vec![0; total_dies],
             die_intervals: (0..total_dies).map(|_| IntervalTracker::default()).collect(),
             die_stats,
             staging_groups: HashMap::new(),
-            pending: VecDeque::new(),
+            incoming: VecDeque::new(),
+            candidates_buf: Vec::with_capacity(total_dies),
             heap: BinaryHeap::new(),
             peak_global_inflight: 0,
             global_stall_count: 0,
@@ -428,6 +482,7 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             max_wait_us: 0.0,
             bypassed_groups: 0,
             sum_array_busy_us: 0.0,
+            sum_bus_busy_us: 0.0,
             host_fc: SourceFcStats::default(),
             ftl_fc: SourceFcStats::default(),
         }
@@ -482,65 +537,145 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         let slots = group.cmds.len();
         let global_ok =
             self.global_inflight + slots <= self.cfg.max_global_cmds || self.global_inflight == 0;
-        let die_ok = self.die_inflight[group.die_idx] + slots <= self.cfg.max_die_cmds
+        let die_ok = self.cfg.max_die_cmds == 0
+            || self.die_inflight[group.die_idx] + slots <= self.cfg.max_die_cmds
             || self.die_inflight[group.die_idx] == 0;
         (global_ok && die_ok, !global_ok, !die_ok)
     }
 
-    fn find_schedulable_index(&mut self) -> Option<usize> {
-        if self.pending.is_empty() {
+    /// Stage 1: Move ready commands from `incoming` into their independent per-Die FTL->NFI
+    /// command channel (`max_die_channel_depth`). A full Die channel only blocks that Die while
+    /// preserving per-Die FIFO; other Die channels continue accepting commands independently.
+    fn dispatch_to_die_channels(&mut self) -> bool {
+        let mut moved = false;
+        let mut blocked_dies: Vec<usize> = Vec::new();
+        let mut i = 0;
+
+        while i < self.incoming.len() {
+            if self.incoming[i].arrival_us > self.now_us {
+                break;
+            }
+            let die_idx = self.incoming[i].die_idx;
+            if blocked_dies.contains(&die_idx) {
+                i += 1;
+                continue;
+            }
+            let slots = self.incoming[i].cmds.len();
+            let depth = self.die_ch_depth[die_idx];
+            let ch_ok = depth + slots <= self.cfg.max_die_channel_depth || depth == 0;
+            if ch_ok {
+                if let Some(mut group) = self.incoming.remove(i) {
+                    let enter_us = self.now_us.max(group.arrival_us);
+                    let ftl_wait = (enter_us - group.arrival_us).max(0.0);
+                    group.ch_enter_us = enter_us;
+                    self.ftl_ch_wait_us += ftl_wait;
+                    self.die_stats[die_idx].ch_wait_us += ftl_wait;
+
+                    let new_depth = depth + slots;
+                    self.die_ch_depth[die_idx] = new_depth;
+                    self.die_stats[die_idx].peak_ch_depth =
+                        self.die_stats[die_idx].peak_ch_depth.max(new_depth);
+                    self.total_ch_depth += slots;
+                    self.peak_total_ch_depth =
+                        self.peak_total_ch_depth.max(self.total_ch_depth);
+                    self.die_channels[die_idx].push_back(group);
+                    moved = true;
+                    continue;
+                }
+            } else {
+                if !self.incoming[i].saw_ch_stall {
+                    let src = self.incoming[i].source;
+                    self.incoming[i].saw_ch_stall = true;
+                    self.ftl_ch_stall_count += 1;
+                    self.die_stats[die_idx].ch_stall_count += 1;
+                    match src {
+                        CmdSource::Host => self.host_fc.ch_stall_count += 1,
+                        CmdSource::Ftl => self.ftl_fc.ch_stall_count += 1,
+                    }
+                }
+                blocked_dies.push(die_idx);
+                i += 1;
+            }
+        }
+        moved
+    }
+
+    /// Stage 2: Select the oldest admissible Die-channel head to issue to NFI.
+    /// Requires physical CH bus to be free (`ch_bus_free_us[ch] <= now_us`).
+    /// When `bypass_blocked_die` is true, a Die blocked by NFI per-Die cap or busy CH bus
+    /// does not stall other ready Die channels. NFI global cap stops further bypass.
+    fn find_schedulable_die(&mut self) -> Option<usize> {
+        self.candidates_buf.clear();
+        for (d, q) in self.die_channels.iter().enumerate() {
+            if let Some(g) = q.front() {
+                self.candidates_buf.push((g.first_seq_id, d));
+            }
+        }
+        if self.candidates_buf.is_empty() {
             return None;
         }
+        self.candidates_buf.sort_unstable_by_key(|&(seq, _)| seq);
+
         let max_scan = if self.cfg.bypass_blocked_die {
-            self.pending.len()
+            self.candidates_buf.len()
         } else {
             1
         };
 
-        // Track dies already blocked ahead of us to preserve strict FIFO within each Die.
-        let mut blocked_dies = Vec::new();
         for idx in 0..max_scan {
-            let group = &self.pending[idx];
-            if group.arrival_us > self.now_us {
-                break;
-            }
-            let die_idx = group.die_idx;
-            if blocked_dies.contains(&die_idx) {
+            let die_idx = self.candidates_buf[idx].1;
+            let ch = self.die_channels[die_idx][0].ch;
+            if self.ch_bus_free_us[ch] > self.now_us {
+                // Physical CH bus is currently busy; do not charge global/Die slot stalls.
+                // In strict mode (max_scan == 1), this naturally waits for the bus.
                 continue;
             }
+            let group = &self.die_channels[die_idx][0];
             let (ok, g_block, d_block) = self.can_admit(group);
             if ok {
                 if idx > 0 {
                     self.bypassed_groups += 1;
                 }
-                return Some(idx);
+                return Some(die_idx);
             }
-            if g_block && !self.pending[idx].saw_global_stall {
-                let src = self.pending[idx].source;
-                self.pending[idx].saw_global_stall = true;
+            if g_block && !self.die_channels[die_idx][0].saw_global_stall {
+                let src = self.die_channels[die_idx][0].source;
+                self.die_channels[die_idx][0].saw_global_stall = true;
                 self.global_stall_count += 1;
                 match src {
-                    CmdSource::Host => self.host_fc.stall_count += 1,
-                    CmdSource::Ftl => self.ftl_fc.stall_count += 1,
+                    CmdSource::Host => self.host_fc.global_stall_count += 1,
+                    CmdSource::Ftl => self.ftl_fc.global_stall_count += 1,
                 }
             }
-            if d_block && !self.pending[idx].saw_die_stall {
-                let src = self.pending[idx].source;
-                self.pending[idx].saw_die_stall = true;
+            if d_block && !self.die_channels[die_idx][0].saw_die_stall {
+                let src = self.die_channels[die_idx][0].source;
+                self.die_channels[die_idx][0].saw_die_stall = true;
                 self.die_stall_count += 1;
                 self.die_stats[die_idx].stall_count += 1;
                 match src {
-                    CmdSource::Host => self.host_fc.stall_count += 1,
-                    CmdSource::Ftl => self.ftl_fc.stall_count += 1,
+                    CmdSource::Host => self.host_fc.die_stall_count += 1,
+                    CmdSource::Ftl => self.ftl_fc.die_stall_count += 1,
                 }
             }
-            blocked_dies.push(die_idx);
             if g_block {
-                // Global cap hit: cannot bypass any further group either.
+                // Global NFI cap hit: cannot bypass any further Die channel either.
                 break;
             }
         }
         None
+    }
+
+    fn next_blocked_bus_free_us(&self) -> Option<f64> {
+        let mut earliest: Option<f64> = None;
+        for q in &self.die_channels {
+            if let Some(g) = q.front() {
+                let bus_t = self.ch_bus_free_us[g.ch];
+                if bus_t > self.now_us {
+                    earliest = Some(earliest.map_or(bus_t, |m| m.min(bus_t)));
+                }
+            }
+        }
+        earliest
     }
 
     fn issue_group(&mut self, group: PendingGroup) -> Result<()> {
@@ -548,7 +683,9 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         let ch = group.ch;
         let die_idx = group.die_idx;
 
-        let bus_start = self.now_us.max(group.arrival_us).max(self.ch_bus_free_us[ch]);
+        // Caller guarantees `self.ch_bus_free_us[ch] <= self.now_us` and `group.ch_enter_us <= self.now_us`.
+        let bus_start = self.now_us;
+        let nfi_wait = (bus_start - group.ch_enter_us).max(0.0);
         let wait_us = (bus_start - group.arrival_us).max(0.0);
         let bus_end = bus_start + group.bus_xfer_us;
         self.ch_bus_free_us[ch] = bus_end;
@@ -557,9 +694,11 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         self.min_issue_us = Some(self.min_issue_us.map_or(bus_start, |m| m.min(bus_start)));
         self.max_done_us = self.max_done_us.max(done_us);
 
+        self.nfi_wait_us += nfi_wait;
         self.total_wait_us += wait_us;
         self.max_wait_us = self.max_wait_us.max(wait_us);
         self.sum_array_busy_us += group.op_busy_us;
+        self.sum_bus_busy_us += group.bus_xfer_us;
         match group.source {
             CmdSource::Host => {
                 self.host_fc.wait_us += wait_us;
@@ -584,6 +723,7 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         self.die_stats[die_idx].peak_inflight =
             self.die_stats[die_idx].peak_inflight.max(self.die_inflight[die_idx]);
         self.die_stats[die_idx].issued_cmds += slots as u64;
+        self.die_stats[die_idx].nfi_wait_us += nfi_wait;
         self.die_stats[die_idx].wait_us += wait_us;
         self.die_stats[die_idx].sum_array_busy_us += group.op_busy_us;
         self.die_intervals[die_idx].on_start(bus_start, slots);
@@ -592,6 +732,7 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             done_us,
             ch,
             die_idx,
+            seq_id: group.first_seq_id,
             slots,
         });
 
@@ -611,14 +752,21 @@ impl<E: NfiExporter> FlowControlExporter<E> {
     fn drain_ready_up_to(&mut self, target_us: Option<f64>) -> Result<()> {
         loop {
             self.retire_until(self.now_us);
-            if let Some(idx) = self.find_schedulable_index() {
-                if let Some(group) = self.pending.remove(idx) {
+            let dispatched = self.dispatch_to_die_channels();
+            if let Some(die_idx) = self.find_schedulable_die() {
+                if let Some(group) = self.die_channels[die_idx].pop_front() {
+                    let slots = group.cmds.len();
+                    self.die_ch_depth[die_idx] = self.die_ch_depth[die_idx].saturating_sub(slots);
+                    self.total_ch_depth = self.total_ch_depth.saturating_sub(slots);
                     self.issue_group(group)?;
                 }
                 continue;
             }
+            if dispatched {
+                continue;
+            }
 
-            if self.pending.is_empty() {
+            if self.incoming.is_empty() && self.total_ch_depth == 0 {
                 if let Some(t) = target_us {
                     if t > self.now_us {
                         self.now_us = t;
@@ -628,15 +776,21 @@ impl<E: NfiExporter> FlowControlExporter<E> {
                 break;
             }
 
-            // Pick the next meaningful event timestamp: either earliest completion or head arrival.
+            // Pick the next meaningful event timestamp: earliest completion, busy CH bus release, or future arrival.
             let next_comp = self.heap.peek().map(|ev| ev.done_us);
-            let next_arr = self.pending.front().map(|g| g.arrival_us);
+            let next_bus = self.next_blocked_bus_free_us();
+            let next_arr = self
+                .incoming
+                .front()
+                .map(|g| g.arrival_us)
+                .filter(|&a| a > self.now_us);
 
-            let next_t = match (next_comp, next_arr) {
-                (Some(c), Some(a)) if a > self.now_us => c.min(a),
-                (Some(c), _) => c,
-                (None, Some(a)) if a > self.now_us => a,
-                _ => break,
+            let mut next_t: Option<f64> = None;
+            for cand in [next_comp, next_bus, next_arr].into_iter().flatten() {
+                next_t = Some(next_t.map_or(cand, |m| m.min(cand)));
+            }
+            let Some(next_t) = next_t else {
+                break;
             };
 
             if let Some(limit) = target_us {
@@ -655,17 +809,56 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         Ok(())
     }
 
+    /// Bounded-memory backpressure drain: when `incoming` hits `MAX_PENDING_LOOKAHEAD`
+    /// (e.g., `use_send_time = false` or a massive same-timestamp burst), advance `now_us`
+    /// past the burst timestamp until at least half the lookahead buffer has drained.
+    fn drain_incoming_below(&mut self, target_len: usize) -> Result<()> {
+        loop {
+            self.retire_until(self.now_us);
+            let dispatched = self.dispatch_to_die_channels();
+            if let Some(die_idx) = self.find_schedulable_die() {
+                if let Some(group) = self.die_channels[die_idx].pop_front() {
+                    let slots = group.cmds.len();
+                    self.die_ch_depth[die_idx] = self.die_ch_depth[die_idx].saturating_sub(slots);
+                    self.total_ch_depth = self.total_ch_depth.saturating_sub(slots);
+                    self.issue_group(group)?;
+                }
+                continue;
+            }
+            if dispatched {
+                continue;
+            }
+            if self.incoming.len() <= target_len {
+                break;
+            }
+
+            let next_comp = self.heap.peek().map(|ev| ev.done_us);
+            let next_bus = self.next_blocked_bus_free_us();
+            let mut next_t: Option<f64> = None;
+            for cand in [next_comp, next_bus].into_iter().flatten() {
+                next_t = Some(next_t.map_or(cand, |m| m.min(cand)));
+            }
+            let Some(next_t) = next_t else {
+                break;
+            };
+            self.now_us = next_t.max(self.now_us);
+            self.retire_until(self.now_us);
+        }
+        Ok(())
+    }
+
     fn enqueue_group(&mut self, group: PendingGroup) -> Result<()> {
         let arr = group.arrival_us;
-        if arr > self.now_us && !self.pending.is_empty() {
+        if arr > self.now_us && (!self.incoming.is_empty() || self.total_ch_depth > 0) {
             self.drain_ready_up_to(Some(arr))?;
         } else if arr > self.now_us {
             self.now_us = arr;
             self.retire_until(self.now_us);
         }
-        self.pending.push_back(group);
-        if self.pending.len() >= MAX_PENDING_LOOKAHEAD {
-            self.drain_ready_up_to(Some(arr))?;
+        self.incoming.push_back(group);
+        if self.incoming.len() >= MAX_PENDING_LOOKAHEAD {
+            // Relax arrival cap so `use_send_time = false` or huge same-timestamp bursts stay bounded in memory.
+            self.drain_incoming_below(MAX_PENDING_LOOKAHEAD / 2)?;
         }
         Ok(())
     }
@@ -676,9 +869,10 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             _ => 0.0,
         };
         let active_busy_span_us = self.global_interval.active_us;
-        let hidden_busy_us = (self.sum_array_busy_us - active_busy_span_us).max(0.0);
+        let sum_total_busy_us = self.sum_array_busy_us + self.sum_bus_busy_us;
+        let hidden_busy_us = (sum_total_busy_us - active_busy_span_us).max(0.0);
         let effective_parallelism = if active_busy_span_us > 0.0 {
-            self.sum_array_busy_us / active_busy_span_us
+            sum_total_busy_us / active_busy_span_us
         } else {
             0.0
         };
@@ -686,9 +880,10 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         let mut per_channel = self.ch_stats.clone();
         for (i, ch_s) in per_channel.iter_mut().enumerate() {
             ch_s.active_span_us = self.ch_intervals[i].active_us;
-            ch_s.hidden_busy_us = (ch_s.sum_array_busy_us - ch_s.active_span_us).max(0.0);
+            let ch_total_busy = ch_s.sum_array_busy_us + ch_s.bus_busy_us;
+            ch_s.hidden_busy_us = (ch_total_busy - ch_s.active_span_us).max(0.0);
             ch_s.avg_parallelism = if ch_s.active_span_us > 0.0 {
-                ch_s.sum_array_busy_us / ch_s.active_span_us
+                ch_total_busy / ch_s.active_span_us
             } else {
                 0.0
             };
@@ -707,6 +902,12 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         FlowControlStats {
             enabled: true,
             timing_corner: self.cfg.timing_corner.as_str().to_string(),
+            num_die_channels: self.die_channels.len(),
+            max_die_channel_depth: self.cfg.max_die_channel_depth,
+            peak_total_ch_depth: self.peak_total_ch_depth,
+            ftl_ch_stall_count: self.ftl_ch_stall_count,
+            ftl_ch_wait_us: self.ftl_ch_wait_us,
+            nfi_wait_us: self.nfi_wait_us,
             max_global_cmds: self.cfg.max_global_cmds,
             max_die_cmds: self.cfg.max_die_cmds,
             bypass_blocked_die: self.cfg.bypass_blocked_die,
@@ -720,6 +921,8 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             wall_duration_us,
             active_busy_span_us,
             sum_array_busy_us: self.sum_array_busy_us,
+            sum_bus_busy_us: self.sum_bus_busy_us,
+            sum_total_busy_us,
             hidden_busy_us,
             effective_parallelism,
             peak_global_inflight: self.peak_global_inflight,
@@ -794,14 +997,18 @@ impl<E: NfiExporter> NfiExporter for FlowControlExporter<E> {
         } else {
             CmdSource::Ftl
         };
+        let first_seq_id = cmds.first().map(|c| c.seq_id).unwrap_or(0);
         let group = PendingGroup {
+            first_seq_id,
             ch,
             die_idx,
             source,
             arrival_us: self.cur_arrival_us,
+            ch_enter_us: self.cur_arrival_us,
             op_busy_us,
             bus_xfer_us,
             cmds,
+            saw_ch_stall: false,
             saw_global_stall: false,
             saw_die_stall: false,
         };
@@ -815,6 +1022,7 @@ impl<E: NfiExporter> NfiExporter for FlowControlExporter<E> {
             orphans.sort_by_key(|(gid, _)| *gid);
             for (_, cmds) in orphans {
                 if let Some(first) = cmds.first() {
+                    let first_seq_id = first.seq_id;
                     let ch = first.ch as usize;
                     let die_idx = self.die_index(first.ch, first.ce, first.die);
                     let source = if cmds.iter().any(|c| c.cmd_source == CmdSource::Host) {
@@ -822,14 +1030,17 @@ impl<E: NfiExporter> NfiExporter for FlowControlExporter<E> {
                     } else {
                         CmdSource::Ftl
                     };
-                    self.pending.push_back(PendingGroup {
+                    self.incoming.push_back(PendingGroup {
+                        first_seq_id,
                         ch,
                         die_idx,
                         source,
                         arrival_us: self.cur_arrival_us,
+                        ch_enter_us: self.cur_arrival_us,
                         op_busy_us: 0.0,
                         bus_xfer_us: 0.0,
                         cmds,
+                        saw_ch_stall: false,
                         saw_global_stall: false,
                         saw_die_stall: false,
                     });

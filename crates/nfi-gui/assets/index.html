@@ -628,21 +628,25 @@
     <!-- 5. NFI Flow Control & Busy/Idle Window -->
     <div class="card">
       <div class="card-title">
-        <span>5. NFI 流控与忙闲窗口</span>
-        <span class="hint">2CH并行 · Die Interleave</span>
+        <span>5. FTL/NFI 流控与忙闲窗口</span>
+        <span class="hint">Die通道 · 2CH并行</span>
       </div>
       <label class="checkbox-row" style="margin-bottom:8px;">
         <input type="checkbox" id="fcEnabled" onchange="toggleFcInputs()" /> 启用主动流控与忙闲窗口调度
       </label>
       <div id="fcWrap" style="display:none;">
-        <div class="grid-2" style="margin-bottom:8px;">
+        <div class="grid-3" style="margin-bottom:8px;">
           <div>
-            <label>全局在飞上限</label>
+            <label title="NFI 侧全局在飞命令上限（常用 256 / 512）">NFI 全局上限</label>
             <input type="number" id="fcMaxGlobal" min="1" max="65536" value="256" />
           </div>
           <div>
-            <label>单 Die 在飞上限</label>
-            <input type="number" id="fcMaxDie" min="1" max="4096" value="18" />
+            <label title="FTL→NFI 按 Die 分发的独立通道深度上限（默认 64，共 CH×CE×Die 个通道）">Die 通道深度</label>
+            <input type="number" id="fcMaxDieChDepth" min="1" max="4096" value="64" oninput="updateFcWarnings()" />
+          </div>
+          <div>
+            <label title="NFI 侧单 Die 在飞命令上限（默认 18，填 0 表示不单独限制）">Die 在飞上限</label>
+            <input type="number" id="fcMaxDie" min="0" max="4096" value="18" oninput="updateFcWarnings()" />
           </div>
         </div>
         <div style="margin-bottom:8px;">
@@ -673,7 +677,8 @@
           <label class="checkbox-row"><input type="checkbox" id="fcBypass" checked /> 满 Die 绕过</label>
           <label class="checkbox-row"><input type="checkbox" id="fcUseSendTime" checked /> 按 send_time</label>
         </div>
-        <div style="font-size:10.5px;color:var(--muted);margin-top:5px;">按命令行计槽位，tPROG/tBERS 仅挂在 8010/60D0 组尾，完成后整组释放；不考虑读写擦冲突与读抢占。</div>
+        <div id="fcWarnBox" style="display:none;font-size:10.5px;color:#fcd34d;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);border-radius:6px;padding:6px 8px;margin-top:6px;"></div>
+        <div style="font-size:10.5px;color:var(--muted);margin-top:5px;">FTL→NFI 按 Die 独立通道分发（共 CH×CE×Die 个通道，满深度只阻塞该 Die，<b>始终独立不互阻</b>）；「满 Die 绕过」关闭后的严格阻塞<b>仅作用于 Stage 2（NFI 准入）</b>。NFI 侧共享全局上限 256/512。按命令行计槽位，tPROG/tBERS 仅挂在 8010/60D0 组尾，完成后整组释放。</div>
       </div>
     </div>
   </aside>
@@ -727,6 +732,7 @@
           <span class="hint" id="fcTimingHint"></span>
         </div>
         <div class="kpi-grid" id="fcKpiGrid" style="margin-bottom:12px;"></div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">NFI 流控池内的命令来源统计拆解（同一套流控池，按命令来源分类统计，并非独立 Host 流控）</div>
         <div class="table-wrap" style="margin-bottom:12px;">
           <table class="cmd-table">
             <thead>
@@ -735,7 +741,9 @@
                 <th>含义</th>
                 <th>命令数</th>
                 <th>占比</th>
-                <th>阻塞次数</th>
+                <th>通道阻塞</th>
+                <th>NFI全局阻塞</th>
+                <th>NFI单Die阻塞</th>
                 <th>累计等待 (ms)</th>
                 <th>累计阵列忙 (ms)</th>
               </tr>
@@ -743,29 +751,30 @@
             <tbody id="fcSourceTbody"></tbody>
           </table>
         </div>
-        <div class="charts-grid">
-          <div>
-            <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Channel 并行与时间隐藏（同 CH 不同 Die Interleave）</div>
-            <div id="fcChannelBox"></div>
-          </div>
-          <div>
-            <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Per-Die 流控水位与利用率</div>
-            <div class="table-wrap" style="max-height:220px;">
-              <table class="cmd-table">
-                <thead>
-                  <tr>
-                    <th>Die</th>
-                    <th>命令数</th>
-                    <th>峰值/上限</th>
-                    <th>阻塞次数</th>
-                    <th>等待 (ms)</th>
-                    <th>活跃 (ms)</th>
-                    <th>利用率</th>
-                  </tr>
-                </thead>
-                <tbody id="fcDieTbody"></tbody>
-              </table>
-            </div>
+        <div style="margin-bottom:14px;">
+          <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Channel 并行与时间隐藏（同 CH 不同 Die Interleave，含总线耗时）</div>
+          <div id="fcChannelBox"></div>
+        </div>
+        <div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Per-Die 通道深度（FTL侧）与在飞水位（NFI侧）</div>
+          <div class="table-wrap" style="max-height:260px;">
+            <table class="cmd-table">
+              <thead>
+                <tr>
+                  <th>Die 通道</th>
+                  <th>命令数</th>
+                  <th>通道峰值/深度</th>
+                  <th>通道阻塞</th>
+                  <th>通道等待 (ms)</th>
+                  <th>NFI在飞峰值</th>
+                  <th>NFI阻塞</th>
+                  <th>NFI等待 (ms)</th>
+                  <th>活跃 (ms)</th>
+                  <th title="分母为全局活跃窗口 active_busy_span_us（不含 Host 空闲间隙）">活跃窗口利用率</th>
+                </tr>
+              </thead>
+              <tbody id="fcDieTbody"></tbody>
+            </table>
           </div>
         </div>
       </div>
@@ -995,6 +1004,7 @@ function loadProfileIntoEditor(p) {
     if (fc) {
       document.getElementById('fcEnabled').checked = !!fc.enabled;
       document.getElementById('fcMaxGlobal').value = fc.max_global_cmds ?? 256;
+      document.getElementById('fcMaxDieChDepth').value = fc.max_die_channel_depth ?? 64;
       document.getElementById('fcMaxDie').value = fc.max_die_cmds ?? 18;
       document.getElementById('fcCorner').value = fc.timing_corner || 'typical';
       document.getElementById('fcTrTyp').value = fc.t_r_typ_us ?? 22;
@@ -1047,7 +1057,32 @@ function toggleSplitInputs() {
 }
 
 function toggleFcInputs() {
-  document.getElementById('fcWrap').style.display = document.getElementById('fcEnabled').checked ? 'block' : 'none';
+  const en = document.getElementById('fcEnabled').checked;
+  document.getElementById('fcWrap').style.display = en ? 'block' : 'none';
+  if (en) updateFcWarnings();
+}
+
+function updateFcWarnings() {
+  const box = document.getElementById('fcWarnBox');
+  if (!box) return;
+  const planes = Number(document.getElementById('qPlane')?.value) || 6;
+  const mpRows = planes * 3;
+  const chDepth = Number(document.getElementById('fcMaxDieChDepth')?.value) || 0;
+  const dieCap = Number(document.getElementById('fcMaxDie')?.value);
+  const msgs = [];
+  if (chDepth > 0 && chDepth < mpRows) {
+    msgs.push(`Die 通道深度 (${chDepth}) 小于单组 MP 写 (${mpRows} 行)，空队列保护可避免死锁，但单组写将占满整条通道。`);
+  }
+  if (Number.isFinite(dieCap) && dieCap > 0 && dieCap < mpRows) {
+    msgs.push(`NFI 单 Die 在飞上限 (${dieCap}) 小于单组 MP 写 (${mpRows} 行)，空 Die 保护可避免死锁，但单组写将占满该 Die 配额。`);
+  }
+  if (msgs.length > 0) {
+    box.style.display = 'block';
+    box.textContent = `⚠ ${msgs.join(' ')}`;
+  } else {
+    box.style.display = 'none';
+    box.textContent = '';
+  }
 }
 
 async function pickFile(kind, btn) {
@@ -1159,7 +1194,8 @@ async function runSimulation() {
     split_csv_files: splitMode !== 'none' && document.getElementById('splitCsvFiles').checked,
     fc_enabled: document.getElementById('fcEnabled').checked,
     fc_max_global_cmds: Number(document.getElementById('fcMaxGlobal').value) || 256,
-    fc_max_die_cmds: Number(document.getElementById('fcMaxDie').value) || 18,
+    fc_max_die_channel_depth: Number(document.getElementById('fcMaxDieChDepth').value) || 64,
+    fc_max_die_cmds: (() => { const v = Number(document.getElementById('fcMaxDie').value); return Number.isFinite(v) && v >= 0 ? v : 18; })(),
     fc_bypass_blocked_die: document.getElementById('fcBypass').checked,
     fc_use_send_time: document.getElementById('fcUseSendTime').checked,
     fc_timing_corner: document.getElementById('fcCorner').value,
@@ -1307,22 +1343,31 @@ function renderFlowControl(job) {
     return;
   }
   card.style.display = 'block';
+  const numDieCh = fc.num_die_channels ?? (fc.per_die || []).length;
+  const maxDieChDepth = fc.max_die_channel_depth ?? 64;
+  const dieCapLabel = fc.max_die_cmds > 0 ? `单Die在飞 ${fc.max_die_cmds}` : '单Die在飞 不限';
   document.getElementById('fcMeta').textContent =
-    `(${fc.timing_corner} · 全局 ${fc.max_global_cmds} / 单 Die ${fc.max_die_cmds} · ${fc.bypass_blocked_die ? '满Die绕过' : '严格阻塞'} · ${fc.use_send_time ? '按send_time' : '极限背压'})`;
+    `(${fc.timing_corner} · FTL通道 ${numDieCh}×${maxDieChDepth} · NFI全局 ${fc.max_global_cmds} / ${dieCapLabel} · ${fc.bypass_blocked_die ? '满Die绕过' : '严格阻塞'} · ${fc.use_send_time ? '按send_time' : '极限背压'})`;
   document.getElementById('fcTimingHint').textContent =
     `tR=${fc.t_r_us}us · tPROG=${fc.t_prog_us}us · tBERS=${(fc.t_bers_us / 1000).toFixed(1)}ms`;
 
   const peakPct = ((fc.peak_global_inflight / Math.max(1, fc.max_global_cmds)) * 100).toFixed(1);
+  const totalChCap = Math.max(1, numDieCh * maxDieChDepth);
   const kpis = [
     {
-      label: '全局在飞水位峰值',
+      label: 'NFI 全局在飞水位峰值',
       val: `${fc.peak_global_inflight} <span style="font-size:13px;color:var(--muted)">/ ${fc.max_global_cmds} (${peakPct}%)</span>`,
-      sub: `全局阻塞: ${fc.global_stall_count} 次`,
+      sub: `NFI全局阻塞: ${fc.global_stall_count} 次 · Die在飞阻塞: ${fc.die_stall_count} 次`,
     },
     {
-      label: 'Die 流控阻塞与绕过',
-      val: `${fc.die_stall_count.toLocaleString()} 次`,
-      sub: `绕过队头: ${fc.bypassed_groups.toLocaleString()} 组 · 最大等待: ${fc.max_wait_us.toFixed(1)} us`,
+      label: 'FTL Die 通道缓冲峰值',
+      val: `${fc.peak_total_ch_depth ?? 0} <span style="font-size:13px;color:var(--muted)">/ ${totalChCap} (${numDieCh}×${maxDieChDepth})</span>`,
+      sub: `通道满阻塞: ${fc.ftl_ch_stall_count ?? 0} 次 · 通道等待: ${((fc.ftl_ch_wait_us ?? 0) / 1000).toFixed(2)} ms`,
+    },
+    {
+      label: '绕过与最大等待',
+      val: `${fc.bypassed_groups.toLocaleString()} 组`,
+      sub: `最大总等待: ${fc.max_wait_us.toFixed(1)} us · NFI等待: ${((fc.nfi_wait_us ?? 0) / 1000).toFixed(2)} ms`,
     },
     {
       label: '有效并行度 & 隐藏时间',
@@ -1332,7 +1377,7 @@ function renderFlowControl(job) {
     {
       label: '总窗口跨度 (Wall)',
       val: `${(fc.wall_duration_us / 1000).toFixed(2)} ms`,
-      sub: `累计阵列忙 ${(fc.sum_array_busy_us / 1000).toFixed(2)} ms`,
+      sub: `累计忙 ${((fc.sum_total_busy_us ?? fc.sum_array_busy_us) / 1000).toFixed(2)} ms (阵列 ${(fc.sum_array_busy_us / 1000).toFixed(2)} / 总线 ${((fc.sum_bus_busy_us ?? 0) / 1000).toFixed(2)})`,
     },
   ];
   document.getElementById('fcKpiGrid').innerHTML = kpis.map(k => `
@@ -1358,19 +1403,22 @@ function renderFlowControl(job) {
         <td style="color:var(--muted)">${r.desc}</td>
         <td>${cnt.toLocaleString()}</td>
         <td>${pct}%</td>
-        <td>${(r.d.stall_count || 0).toLocaleString()}</td>
+        <td>${(r.d.ch_stall_count || 0).toLocaleString()}</td>
+        <td>${(r.d.global_stall_count || 0).toLocaleString()}</td>
+        <td>${(r.d.die_stall_count || 0).toLocaleString()}</td>
         <td>${((r.d.wait_us || 0) / 1000).toFixed(2)}</td>
         <td>${((r.d.sum_array_busy_us || 0) / 1000).toFixed(2)}</td>
       </tr>
     `;
   }).join('');
 
-  const maxSum = Math.max(1e-6, ...chs.map(c => c.sum_array_busy_us));
+  const maxSum = Math.max(1e-6, ...chs.map(c => c.sum_array_busy_us + (c.bus_busy_us || 0)));
   document.getElementById('fcChannelBox').innerHTML = chs.map(c => {
+    const totalBusy = c.sum_array_busy_us + (c.bus_busy_us || 0);
     const activeW = (c.active_span_us / maxSum) * 100;
     const hiddenW = (c.hidden_busy_us / maxSum) * 100;
     return `
-      <div class="bar-row" style="grid-template-columns:56px 1fr 180px;" title="活跃 ${(c.active_span_us/1000).toFixed(2)}ms + 隐藏 ${(c.hidden_busy_us/1000).toFixed(2)}ms = 累计忙 ${(c.sum_array_busy_us/1000).toFixed(2)}ms">
+      <div class="bar-row" style="grid-template-columns:56px 1fr 180px;" title="活跃 ${(c.active_span_us/1000).toFixed(2)}ms + 隐藏 ${(c.hidden_busy_us/1000).toFixed(2)}ms = 累计忙 ${(totalBusy/1000).toFixed(2)}ms (阵列 ${(c.sum_array_busy_us/1000).toFixed(2)} + 总线 ${((c.bus_busy_us||0)/1000).toFixed(2)})">
         <div>CH${c.ch}</div>
         <div class="bar-track">
           <div class="bar-seg seg-read" style="width:${activeW.toFixed(2)}%"></div>
@@ -1381,17 +1429,26 @@ function renderFlowControl(job) {
     `;
   }).join('') + `<div class="legend" style="margin-top:6px;margin-bottom:0;"><span><i class="dot seg-read"></i>活跃跨度</span><span><i class="dot seg-cyan"></i>Interleave 隐藏时间</span></div>`;
 
-  document.getElementById('fcDieTbody').innerHTML = (fc.per_die || []).map(d => `
+  document.getElementById('fcDieTbody').innerHTML = (fc.per_die || []).map(d => {
+    const chPeak = d.peak_ch_depth ?? 0;
+    const chFull = chPeak >= maxDieChDepth;
+    const nfiCapStr = fc.max_die_cmds > 0 ? `${d.peak_inflight} / ${fc.max_die_cmds}` : `${d.peak_inflight}`;
+    const nfiFull = fc.max_die_cmds > 0 && d.peak_inflight >= fc.max_die_cmds;
+    return `
     <tr>
       <td><b>${escapeHtml(d.die_label)}</b></td>
       <td>${d.issued_cmds.toLocaleString()}</td>
-      <td style="color:${d.peak_inflight >= fc.max_die_cmds ? '#fcd34d' : 'var(--text)'}">${d.peak_inflight} / ${fc.max_die_cmds}</td>
+      <td style="color:${chFull ? '#fcd34d' : 'var(--text)'}">${chPeak} / ${maxDieChDepth}</td>
+      <td>${(d.ch_stall_count ?? 0).toLocaleString()}</td>
+      <td>${((d.ch_wait_us ?? 0) / 1000).toFixed(2)}</td>
+      <td style="color:${nfiFull ? '#fcd34d' : 'var(--text)'}">${nfiCapStr}</td>
       <td>${d.stall_count.toLocaleString()}</td>
-      <td>${(d.wait_us / 1000).toFixed(2)}</td>
+      <td>${((d.nfi_wait_us ?? d.wait_us ?? 0) / 1000).toFixed(2)}</td>
       <td>${(d.active_busy_us / 1000).toFixed(2)}</td>
       <td>${d.utilization_pct.toFixed(1)}%</td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 }
 
 function renderSegments(job) {

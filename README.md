@@ -53,7 +53,9 @@ cargo run --release --bin nfi-sim -- \
   --split-ranges "362.3~362.5, 363.7~364.0" \
   --split-export-csv
 
-# 启用 NFI 主动流控与忙闲窗口调度（默认全局 256 / 单 Die 18，YMTC TLC tR/tPROG/tBERS 可配）
+# 启用 FTL/NFI 双层主动流控与忙闲窗口调度
+# FTL 侧按 Die 粒度独立通道分发（共 CH×CE×Die 个通道，默认每通道深度 64）
+# NFI 侧全局在飞上限 256/512 + 可选单 Die 在飞上限 18（填 0 关闭），YMTC TLC tR/tPROG/tBERS 可配
 cargo run --release --bin nfi-sim -- \
   --profile profiles/ymtc_x4_9070.toml \
   --input samples/ufs-host-trace.txt \
@@ -61,6 +63,7 @@ cargo run --release --bin nfi-sim -- \
   --stats samples/out_fc_stats.json \
   --fc-enable \
   --fc-global-cap 256 \
+  --fc-die-ch-depth 64 \
   --fc-die-cap 18 \
   --fc-corner typical
 ```

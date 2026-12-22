@@ -976,4 +976,198 @@ send_line_index,send_time,tag,lun,opcode,command,LBA,byte_sizes,chunksize_raw
         assert_eq!(fc.ftl.sum_array_busy_us, 7000.0); // erase tBERS goes to FTL
         assert_eq!(fc.host.sum_array_busy_us, 335.0 + 22.0); // mixed MP prog + cold read go to HOST
     }
+
+    #[test]
+    fn test_flow_control_per_die_channels_and_independent_backpressure() {
+        use export::NfiExporter;
+        use nfi::addr::WlType;
+        use nfi::cmd_gen::{CmdSource, NfiCommand, NfiOpType};
+
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.nfi.flow_control.enabled = true;
+        cfg.nfi.flow_control.max_global_cmds = 256;
+        cfg.nfi.flow_control.max_die_channel_depth = 64;
+        cfg.nfi.flow_control.max_die_cmds = 18;
+        cfg.nfi.flow_control.use_send_time = true;
+
+        let make_cmd = |seq_id: u64, ch: u16, ce: u16, die: u16, plane: u16| NfiCommand {
+            seq_id,
+            host_line: seq_id,
+            host_tag: Some(seq_id as u32),
+            op_type: NfiOpType::AiprRead,
+            mp_group_id: seq_id,
+            ch,
+            ce,
+            die,
+            plane,
+            block: 0,
+            gppa_page: 0,
+            wl_type: WlType::Tlc,
+            wl_idx: 0,
+            page_offset: 0,
+            sector_mask: 0x1,
+            nand_cmd: "0030".to_string(),
+            glpa_start: Some(seq_id),
+            glpa_count: 1,
+            is_cold_read: false,
+            is_dummy: false,
+            segment_id: None,
+            cmd_source: CmdSource::Host,
+            issue_us: None,
+            done_us: None,
+            fc_wait_us: None,
+        };
+
+        let inner = VecExporter::default();
+        let mut fc_exp = flow_control::FlowControlExporter::new(inner, &cfg);
+        fc_exp.set_arrival_time_us(0.0);
+
+        // Burst 100 AIPR reads to Die 0 (CH0_CE0_D0): exceeds NFI die cap 18 AND FTL channel depth 64
+        for i in 1..=100 {
+            fc_exp.write_cmd(&make_cmd(i, 0, 0, 0, (i % 6) as u16)).unwrap();
+        }
+        // Immediately follow with 10 AIPR reads to Die 1 (CH1_CE0_D0) at the same arrival timestamp
+        for i in 101..=110 {
+            fc_exp.write_cmd(&make_cmd(i, 1, 0, 0, (i % 6) as u16)).unwrap();
+        }
+        fc_exp.finish().unwrap();
+
+        let stats = fc_exp.finalize_stats();
+        let out = fc_exp.into_inner();
+        assert_eq!(out.commands.len(), 110);
+        // 2 * 2 * 2 = 8 independent Die channels, each depth 64
+        assert_eq!(stats.num_die_channels, 8);
+        assert_eq!(stats.max_die_channel_depth, 64);
+
+        // Die 0 must hit FTL channel depth cap (64) and record channel stalls
+        let d0 = stats.per_die.iter().find(|d| d.die_label == "CH0_CE0_D0").unwrap();
+        assert_eq!(d0.peak_ch_depth, 64);
+        assert!(d0.ch_stall_count > 0);
+        assert!(d0.ch_wait_us > 0.0);
+        assert_eq!(d0.peak_inflight, 18);
+
+        // Die 1 must NOT be blocked by Die 0's full channel — issued immediately at t=0.0 us!
+        let d1 = stats.per_die.iter().find(|d| d.die_label == "CH1_CE0_D0").unwrap();
+        assert_eq!(d1.ch_stall_count, 0);
+        assert_eq!(d1.wait_us, 0.0);
+        let d1_first = out.commands.iter().find(|c| c.seq_id == 101).unwrap();
+        assert_eq!(d1_first.issue_us, Some(0.0));
+
+        // Strict FIFO preserved within Die 0
+        let d0_seqs: Vec<u64> = out
+            .commands
+            .iter()
+            .filter(|c| c.ch == 0 && c.ce == 0 && c.die == 0)
+            .map(|c| c.seq_id)
+            .collect();
+        let expected: Vec<u64> = (1..=100).collect();
+        assert_eq!(d0_seqs, expected);
+
+        // Wait-time conservation: total_wait == ftl_ch_wait + nfi_wait
+        assert!((stats.total_wait_us - (stats.ftl_ch_wait_us + stats.nfi_wait_us)).abs() < 1e-6);
+
+        // Verify max_die_cmds == 0 disables extra per-Die NFI in-flight cap while keeping global 256 + ch 64
+        let mut cfg_no_die_cap = cfg.clone();
+        cfg_no_die_cap.nfi.flow_control.max_die_cmds = 0;
+        let mut fc_exp2 = flow_control::FlowControlExporter::new(VecExporter::default(), &cfg_no_die_cap);
+        fc_exp2.set_arrival_time_us(0.0);
+        for i in 1..=100 {
+            fc_exp2.write_cmd(&make_cmd(i, 0, 0, 0, (i % 6) as u16)).unwrap();
+        }
+        fc_exp2.finish().unwrap();
+        let s2 = fc_exp2.finalize_stats();
+        assert_eq!(s2.die_stall_count, 0);
+        assert_eq!(s2.peak_global_inflight, 100);
+    }
+
+    #[test]
+    fn test_flow_control_bus_gating_stall_breakdown_and_bounded_burst() {
+        use export::NfiExporter;
+        use nfi::addr::WlType;
+        use nfi::cmd_gen::{CmdSource, NfiCommand, NfiOpType};
+
+        let make_cmd = |seq_id: u64, ch: u16, ce: u16, die: u16| NfiCommand {
+            seq_id,
+            host_line: seq_id,
+            host_tag: Some(seq_id as u32),
+            op_type: NfiOpType::AiprRead,
+            mp_group_id: seq_id,
+            ch,
+            ce,
+            die,
+            plane: (seq_id % 6) as u16,
+            block: 0,
+            gppa_page: 0,
+            wl_type: WlType::Tlc,
+            wl_idx: 0,
+            page_offset: 0,
+            sector_mask: 0x1,
+            nand_cmd: "0030".to_string(),
+            glpa_start: Some(seq_id),
+            glpa_count: 1,
+            is_cold_read: false,
+            is_dummy: false,
+            segment_id: None,
+            cmd_source: CmdSource::Host,
+            issue_us: None,
+            done_us: None,
+            fc_wait_us: None,
+        };
+
+        // 1. Strict physical CH bus gating + aligned sum_total_busy_us (array + bus)
+        let mut cfg = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg.nfi.flow_control.enabled = true;
+        cfg.nfi.flow_control.use_send_time = false;
+        cfg.nfi.flow_control.t_r_typ_us = 20.0;
+        cfg.nfi.flow_control.bus_xfer_read_us = 5.0;
+        cfg.nfi.flow_control.max_global_cmds = 256;
+        cfg.nfi.flow_control.max_die_channel_depth = 64;
+        cfg.nfi.flow_control.max_die_cmds = 18;
+
+        let mut fc_exp = flow_control::FlowControlExporter::new(VecExporter::default(), &cfg);
+        // Two reads on CH0 (same bus, different Dies) must serialize bus start at 0.0 and 5.0 us.
+        fc_exp.write_cmd(&make_cmd(1, 0, 0, 0)).unwrap();
+        fc_exp.write_cmd(&make_cmd(2, 0, 0, 1)).unwrap();
+        // One read on CH1 starts independently at 0.0 us.
+        fc_exp.write_cmd(&make_cmd(3, 1, 0, 0)).unwrap();
+        fc_exp.finish().unwrap();
+        let s = fc_exp.finalize_stats();
+        let out = fc_exp.into_inner();
+        let c1 = out.commands.iter().find(|c| c.seq_id == 1).unwrap();
+        let c2 = out.commands.iter().find(|c| c.seq_id == 2).unwrap();
+        let c3 = out.commands.iter().find(|c| c.seq_id == 3).unwrap();
+        assert_eq!(c1.issue_us, Some(0.0));
+        assert_eq!(c2.issue_us, Some(5.0));
+        assert_eq!(c3.issue_us, Some(0.0));
+        assert_eq!(s.sum_array_busy_us, 60.0);
+        assert_eq!(s.sum_bus_busy_us, 15.0);
+        assert_eq!(s.sum_total_busy_us, 75.0);
+        assert_eq!(s.active_busy_span_us, 30.0); // [0, 30]
+        assert_eq!(s.hidden_busy_us, 45.0); // 75 - 30
+        // Waiting solely on busy CH bus must NOT charge global or Die slot stalls.
+        assert_eq!(s.global_stall_count, 0);
+        assert_eq!(s.die_stall_count, 0);
+
+        // 2. Massive burst (> 2048 groups) with use_send_time = false must drain smoothly & attribute stalls accurately
+        let mut cfg_burst = SimConfig::from_toml_str(sample_toml()).unwrap();
+        cfg_burst.nfi.flow_control.enabled = true;
+        cfg_burst.nfi.flow_control.use_send_time = false;
+        cfg_burst.nfi.flow_control.max_global_cmds = 256;
+        cfg_burst.nfi.flow_control.max_die_channel_depth = 64;
+        cfg_burst.nfi.flow_control.max_die_cmds = 18;
+        let mut fc_burst =
+            flow_control::FlowControlExporter::new(VecExporter::default(), &cfg_burst);
+        for i in 1..=2500u64 {
+            fc_burst.write_cmd(&make_cmd(i, 0, 0, 0)).unwrap();
+        }
+        fc_burst.finish().unwrap();
+        let sb = fc_burst.finalize_stats();
+        let out_b = fc_burst.into_inner();
+        assert_eq!(out_b.commands.len(), 2500);
+        assert_eq!(sb.host.ch_stall_count, sb.ftl_ch_stall_count);
+        assert_eq!(sb.host.global_stall_count, sb.global_stall_count);
+        assert_eq!(sb.host.die_stall_count, sb.die_stall_count);
+        assert!(sb.ftl_ch_stall_count > 0);
+        assert!(sb.die_stall_count > 0);
+    }
 }

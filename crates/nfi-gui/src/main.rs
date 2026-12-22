@@ -174,6 +174,8 @@ struct RunJobReq {
     #[serde(default)]
     fc_max_global_cmds: Option<usize>,
     #[serde(default)]
+    fc_max_die_channel_depth: Option<usize>,
+    #[serde(default)]
     fc_max_die_cmds: Option<usize>,
     #[serde(default)]
     fc_bypass_blocked_die: Option<bool>,
@@ -728,6 +730,10 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
     }
     if let Some(cap) = req.fc_max_global_cmds {
         cfg.nfi.flow_control.max_global_cmds = cap;
+        fc_overridden = true;
+    }
+    if let Some(depth) = req.fc_max_die_channel_depth {
+        cfg.nfi.flow_control.max_die_channel_depth = depth;
         fc_overridden = true;
     }
     if let Some(cap) = req.fc_max_die_cmds {
