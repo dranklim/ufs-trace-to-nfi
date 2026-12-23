@@ -298,6 +298,10 @@ erase_multiplane_last       = "60D0"
   8. **记录待后续讨论/规划的优化项**：
      - `dispatch_to_die_channels` 当前使用 `blocked_dies: Vec<usize>` 线性查找 + `incoming.remove(i)` 中间搬移（Die 数很大或大突发下可能退化为 `O(N²)`），待详细讨论后再决定是否改为 `Vec<bool>` + 按 Die 分桶队列；
      - 分段级（`Seg N`）独立流控统计与 CSV/预览表拆分暴露 `ftl_ch_wait_us` / `nfi_wait_us`（当前保持 CSV 25 列稳定）。
+  9. **`v0.5.0` — Partial Read、Cache Program 与非阻塞时序序列反推**：
+     - **Partial Read**：默认关闭（`ftl.enable_partial_read`）；开启后单 16KB Page 内读 `4KB / 8KB` 输出独立 `PARTIAL_READ`（`read_partial` 默认 `0030`，`tR_partial = 15 / 16 us` 可配）。
+     - **Cache Program**：默认关闭（`ftl.enable_cache_program`）；按 Die 暂存最近一组 `MP_PROG`，当前占位规则为「同 Die、同 Block、不同 WL」（待后续细化），命中时前组 `8010` 升级为 `8015`（`MP_PROG_CACHE`，`tCBSY = 15 / 30 us` 可配）；遇 `SYNC` / EOF / 该 Die 读或擦 / 换 Block 时以 `8010` 收尾，并精确同步重分类全局与分段 `op_counts`。
+     - **观察/反推模式（默认）**：`nfi.flow_control.array_timing_blocks_issue` 默认 `false`（`tR/tR_partial/tPROG/tCBSY/tBERS` 不阻塞也不重排 NFI 下发），基于下发顺序在 GUI 绘制 Per-Die SVG 序列图/甘特图，并自动反推推荐 NFI 全局/单 Die 上限、通道深度及同 Die R/W/E 冲突建议（追加 `--fc-active-block` 或切换 GUI 下拉即可切回主动反压模式）。
 
 ### Phase 4 — 超大 Trace 压测与扩展能力预留
 - **任务**：

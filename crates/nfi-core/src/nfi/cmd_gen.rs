@@ -21,10 +21,14 @@ pub enum NfiOpType {
     SingleErase = 9,
     MpEraseMid = 10,
     MpEraseLast = 11,
+    /// Multi-plane Cache Program terminating confirm (e.g. 8015, uses tCBSY instead of full tPROG)
+    MpProgCache = 12,
+    /// Partial Read (4KB / 8KB within a 16KB page, uses tR_partial)
+    PartialRead = 13,
 }
 
 impl NfiOpType {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 14;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::SingleProg,
@@ -39,6 +43,8 @@ impl NfiOpType {
         Self::SingleErase,
         Self::MpEraseMid,
         Self::MpEraseLast,
+        Self::MpProgCache,
+        Self::PartialRead,
     ];
 
     #[inline]
@@ -60,15 +66,20 @@ impl NfiOpType {
             Self::SingleErase => "SINGLE_ERASE",
             Self::MpEraseMid => "MP_ERASE_MID",
             Self::MpEraseLast => "MP_ERASE_LAST",
+            Self::MpProgCache => "MP_PROG_CACHE",
+            Self::PartialRead => "PARTIAL_READ",
         }
     }
 
     pub fn category(self) -> NfiOpCategory {
         match self {
-            Self::SingleProg | Self::MpProgMid | Self::MpProgPageEnd | Self::MpProgLast => {
-                NfiOpCategory::Program
-            }
+            Self::SingleProg
+            | Self::MpProgMid
+            | Self::MpProgPageEnd
+            | Self::MpProgCache
+            | Self::MpProgLast => NfiOpCategory::Program,
             Self::AiprRead
+            | Self::PartialRead
             | Self::SingleRead
             | Self::MpReadMid
             | Self::MpReadLast
@@ -183,6 +194,7 @@ impl NfiCmdGenerator {
                 NfiOpType::SingleProg
                 | NfiOpType::MpProgMid
                 | NfiOpType::MpProgPageEnd
+                | NfiOpType::MpProgCache
                 | NfiOpType::MpProgLast,
                 WlType::Tlc,
                 0,
@@ -191,6 +203,7 @@ impl NfiCmdGenerator {
                 NfiOpType::SingleProg
                 | NfiOpType::MpProgMid
                 | NfiOpType::MpProgPageEnd
+                | NfiOpType::MpProgCache
                 | NfiOpType::MpProgLast,
                 WlType::Tlc,
                 1,
@@ -199,12 +212,14 @@ impl NfiCmdGenerator {
                 NfiOpType::SingleProg
                 | NfiOpType::MpProgMid
                 | NfiOpType::MpProgPageEnd
+                | NfiOpType::MpProgCache
                 | NfiOpType::MpProgLast,
                 WlType::Tlc,
                 2,
             ) => self.opcodes.tlc_program_prefix.upper.as_str(),
             (
                 NfiOpType::AiprRead
+                | NfiOpType::PartialRead
                 | NfiOpType::SingleRead
                 | NfiOpType::MpReadMid
                 | NfiOpType::MpReadLast,
@@ -213,6 +228,7 @@ impl NfiCmdGenerator {
             ) => self.opcodes.tlc_read_prefix.lower.as_str(),
             (
                 NfiOpType::AiprRead
+                | NfiOpType::PartialRead
                 | NfiOpType::SingleRead
                 | NfiOpType::MpReadMid
                 | NfiOpType::MpReadLast,
@@ -221,6 +237,7 @@ impl NfiCmdGenerator {
             ) => self.opcodes.tlc_read_prefix.middle.as_str(),
             (
                 NfiOpType::AiprRead
+                | NfiOpType::PartialRead
                 | NfiOpType::SingleRead
                 | NfiOpType::MpReadMid
                 | NfiOpType::MpReadLast,
@@ -234,8 +251,10 @@ impl NfiCmdGenerator {
             NfiOpType::SingleProg => &self.opcodes.program_single,
             NfiOpType::MpProgMid => &self.opcodes.program_multiplane_mid,
             NfiOpType::MpProgPageEnd => &self.opcodes.program_multiplane_page_end,
+            NfiOpType::MpProgCache => &self.opcodes.program_multiplane_cache,
             NfiOpType::MpProgLast => &self.opcodes.program_multiplane_last,
             NfiOpType::AiprRead => &self.opcodes.read_aipr,
+            NfiOpType::PartialRead => &self.opcodes.read_partial,
             NfiOpType::SingleRead => &self.opcodes.read_single,
             NfiOpType::MpReadMid => &self.opcodes.read_multiplane_mid,
             NfiOpType::MpReadLast => &self.opcodes.read_multiplane_last,

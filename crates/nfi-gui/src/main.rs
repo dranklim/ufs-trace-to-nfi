@@ -12,9 +12,9 @@ use nfi_core::config::SimConfig;
 use nfi_core::export::csv_exporter::CsvExporter;
 use nfi_core::export::split_csv_exporter::SplitCsvExporter;
 use nfi_core::export::{NullExporter, PreviewTeeExporter};
-use nfi_core::flow_control::TimingCorner;
+use nfi_core::flow_control::{TimelineSpan, TimingCorner};
 use nfi_core::nfi::cmd_gen::NfiCommand;
-use nfi_core::run_pipeline_with_progress;
+use nfi_core::run_pipeline_with_progress_and_timeline;
 use nfi_core::segment::{parse_manual_ranges_str, SplitMode, TimeUnit};
 use nfi_core::stats::SimStats;
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,7 @@ struct JobState {
     error_message: Option<String>,
     stats: Option<SimStats>,
     preview_cmds: Vec<NfiCommand>,
+    fc_timeline: Vec<TimelineSpan>,
 }
 
 impl Default for JobState {
@@ -94,6 +95,7 @@ impl Default for JobState {
             error_message: None,
             stats: None,
             preview_cmds: Vec::new(),
+            fc_timeline: Vec::new(),
         }
     }
 }
@@ -170,7 +172,13 @@ struct RunJobReq {
     #[serde(default)]
     split_csv_files: Option<bool>,
     #[serde(default)]
+    enable_partial_read: Option<bool>,
+    #[serde(default)]
+    enable_cache_program: Option<bool>,
+    #[serde(default)]
     fc_enabled: Option<bool>,
+    #[serde(default)]
+    fc_array_timing_blocks_issue: Option<bool>,
     #[serde(default)]
     fc_max_global_cmds: Option<usize>,
     #[serde(default)]
@@ -188,9 +196,17 @@ struct RunJobReq {
     #[serde(default)]
     fc_t_r_max_us: Option<f64>,
     #[serde(default)]
+    fc_t_r_partial_typ_us: Option<f64>,
+    #[serde(default)]
+    fc_t_r_partial_max_us: Option<f64>,
+    #[serde(default)]
     fc_t_prog_typ_us: Option<f64>,
     #[serde(default)]
     fc_t_prog_max_us: Option<f64>,
+    #[serde(default)]
+    fc_t_cbsy_typ_us: Option<f64>,
+    #[serde(default)]
+    fc_t_cbsy_max_us: Option<f64>,
     #[serde(default)]
     fc_t_bers_typ_us: Option<f64>,
     #[serde(default)]
@@ -723,9 +739,20 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
             .context("invalid segmentation configuration")?;
     }
 
+    if let Some(en) = req.enable_partial_read {
+        cfg.ftl.enable_partial_read = en;
+    }
+    if let Some(en) = req.enable_cache_program {
+        cfg.ftl.enable_cache_program = en;
+    }
+
     let mut fc_overridden = false;
     if let Some(en) = req.fc_enabled {
         cfg.nfi.flow_control.enabled = en;
+        fc_overridden = true;
+    }
+    if let Some(blk) = req.fc_array_timing_blocks_issue {
+        cfg.nfi.flow_control.array_timing_blocks_issue = blk;
         fc_overridden = true;
     }
     if let Some(cap) = req.fc_max_global_cmds {
@@ -759,8 +786,12 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
     for (opt, target) in [
         (req.fc_t_r_typ_us, &mut cfg.nfi.flow_control.t_r_typ_us),
         (req.fc_t_r_max_us, &mut cfg.nfi.flow_control.t_r_max_us),
+        (req.fc_t_r_partial_typ_us, &mut cfg.nfi.flow_control.t_r_partial_typ_us),
+        (req.fc_t_r_partial_max_us, &mut cfg.nfi.flow_control.t_r_partial_max_us),
         (req.fc_t_prog_typ_us, &mut cfg.nfi.flow_control.t_prog_typ_us),
         (req.fc_t_prog_max_us, &mut cfg.nfi.flow_control.t_prog_max_us),
+        (req.fc_t_cbsy_typ_us, &mut cfg.nfi.flow_control.t_cbsy_typ_us),
+        (req.fc_t_cbsy_max_us, &mut cfg.nfi.flow_control.t_cbsy_max_us),
         (req.fc_t_bers_typ_us, &mut cfg.nfi.flow_control.t_bers_typ_us),
         (req.fc_t_bers_max_us, &mut cfg.nfi.flow_control.t_bers_max_us),
         (req.fc_bus_xfer_read_us, &mut cfg.nfi.flow_control.bus_xfer_read_us),
@@ -864,6 +895,7 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
             error_message: None,
             stats: None,
             preview_cmds: Vec::new(),
+            fc_timeline: Vec::new(),
         };
         next_id
     };
@@ -890,16 +922,17 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
         }
         guard.elapsed_ms = elapsed_ms;
         match res {
-            Ok((stats, preview, seg_files)) => {
-                guard.host_events = stats.host.total_events;
-                guard.nfi_cmds = stats.nfi.total_cmds;
+            Ok(out) => {
+                guard.host_events = out.stats.host.total_events;
+                guard.nfi_cmds = out.stats.nfi.total_cmds;
                 if let Some(tot) = guard.total_bytes {
                     guard.bytes_read = tot;
                     guard.progress_pct = Some(100.0);
                 }
-                guard.segment_csv_files = seg_files;
-                guard.stats = Some(stats);
-                guard.preview_cmds = preview;
+                guard.segment_csv_files = out.seg_files;
+                guard.stats = Some(out.stats);
+                guard.preview_cmds = out.preview;
+                guard.fc_timeline = out.timeline;
                 guard.phase = JobPhase::Done;
             }
             Err(e) => {
@@ -910,6 +943,13 @@ fn start_simulation_job(state: Arc<AppState>, req: RunJobReq) -> Result<u64> {
     });
 
     Ok(job_id)
+}
+
+struct JobOutput {
+    stats: SimStats,
+    preview: Vec<NfiCommand>,
+    seg_files: Vec<String>,
+    timeline: Vec<TimelineSpan>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -923,7 +963,7 @@ fn execute_job(
     state: &Arc<AppState>,
     job_id: u64,
     start: Instant,
-) -> Result<(SimStats, Vec<NfiCommand>, Vec<String>)> {
+) -> Result<JobOutput> {
     let (reader, total_bytes): (Box<dyn Read>, Option<u64>) = if let Some(path) = trace_path {
         let f = File::open(&path)?;
         let len = f.metadata().ok().map(|m| m.len());
@@ -960,34 +1000,53 @@ fn execute_job(
         }
     };
 
+    const TIMELINE_LIMIT: usize = 500;
     let include_fc = cfg.nfi.flow_control.enabled;
-    let (stats, preview, seg_files) = if let Some(csv_path) = output_csv_path {
+    let (stats, preview, seg_files, timeline) = if let Some(csv_path) = output_csv_path {
         if cfg.trace.segmentation.split_csv_files && cfg.trace.segmentation.mode != SplitMode::None {
             let exp = SplitCsvExporter::create_with_fc(csv_path, true, include_fc)?;
             let mut tee = PreviewTeeExporter::new(exp, preview_limit);
-            let stats =
-                run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
+            let (stats, timeline) = run_pipeline_with_progress_and_timeline(
+                cfg,
+                reader,
+                total_bytes,
+                &mut tee,
+                TIMELINE_LIMIT,
+                update_progress,
+            )?;
             let (exp, preview) = tee.into_inner();
             let seg_files = exp
                 .segment_files
                 .into_iter()
                 .map(|p| p.display().to_string())
                 .collect();
-            (stats, preview, seg_files)
+            (stats, preview, seg_files, timeline)
         } else {
             let csv_exp = CsvExporter::create_with_fc(csv_path, include_fc)?;
             let mut tee = PreviewTeeExporter::new(csv_exp, preview_limit);
-            let stats =
-                run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
+            let (stats, timeline) = run_pipeline_with_progress_and_timeline(
+                cfg,
+                reader,
+                total_bytes,
+                &mut tee,
+                TIMELINE_LIMIT,
+                update_progress,
+            )?;
             let (_, preview) = tee.into_inner();
-            (stats, preview, Vec::new())
+            (stats, preview, Vec::new(), timeline)
         }
     } else {
         let mut tee = PreviewTeeExporter::new(NullExporter, preview_limit);
-        let stats =
-            run_pipeline_with_progress(cfg, reader, total_bytes, &mut tee, update_progress)?;
+        let (stats, timeline) = run_pipeline_with_progress_and_timeline(
+            cfg,
+            reader,
+            total_bytes,
+            &mut tee,
+            TIMELINE_LIMIT,
+            update_progress,
+        )?;
         let (_, preview) = tee.into_inner();
-        (stats, preview, Vec::new())
+        (stats, preview, Vec::new(), timeline)
     };
 
     if let Some(sp) = stats_json_path {
@@ -999,7 +1058,12 @@ fn execute_job(
         fs::write(sp, stats.to_json_pretty()?)?;
     }
 
-    Ok((stats, preview, seg_files))
+    Ok(JobOutput {
+        stats,
+        preview,
+        seg_files,
+        timeline,
+    })
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(req: &mut Request) -> Result<T> {

@@ -73,6 +73,10 @@ erase_on_new_block = true
 flush_pad_dummy = true
 # 是否在读命令后显式拆出 05E0 (Random Data Out) 独立行（默认关闭）
 emit_read_data_out = false
+# 是否启用 Partial Read（4KB / 8KB 读生成 PARTIAL_READ 并使用独立 tR_partial，默认关闭）
+enable_partial_read = false
+# 是否启用 Cache Program（同 Die 同 Block 不同 WL 连续 MP 写将前组 8010 升级为 8015 并使用 tCBSY，默认关闭）
+enable_cache_program = false
 
 [nfi.opcodes]
 # 指令前缀默认留空；若特定颗粒协议需要（如 01h/02h/03h 或 09h）直接填入即可
@@ -82,8 +86,10 @@ tlc_read_prefix    = { lower = "", middle = "", upper = "" }
 program_single              = "8010"
 program_multiplane_mid      = "8011"
 program_multiplane_page_end = "801A"
+program_multiplane_cache    = "8015"
 program_multiplane_last     = "8010"
 read_aipr                   = "0030"
+read_partial                = "0030"
 read_single                 = "0030"
 read_multiplane_mid         = "0032"
 read_multiplane_last        = "0030"
@@ -101,6 +107,7 @@ erase_multiplane_last       = "60D0"
 # - 不考虑读写擦冲突与硬件优先读抢占
 [nfi.flow_control]
 enabled = false
+array_timing_blocks_issue = false # false=观察/反推模式(tPROG/tBERS不阻塞下发，仅画序列图并反推策略)；true=主动反压模式
 max_global_cmds = 256      # NFI 侧全局在飞命令上限（常用 256 / 512）
 max_die_channel_depth = 64 # FTL->NFI 单 Die 独立通道最大深度（按命令行计，默认 64）
 max_die_cmds = 18          # NFI 侧可选单 Die 在飞命令上限（默认 18，0 表示不单独限制）
@@ -108,8 +115,12 @@ bypass_blocked_die = true  # 某 Die 满水线时绕过队头先发其他未满 
 timing_corner = "typical"  # "typical" | "max"
 t_r_typ_us = 22.0          # YMTC TLC tR 典型值 (us)
 t_r_max_us = 23.0          # YMTC TLC tR 最大值 (us)
+t_r_partial_typ_us = 15.0  # Partial Read (4K/8K) tR_partial 典型值占位 (us)
+t_r_partial_max_us = 16.0  # Partial Read (4K/8K) tR_partial 最大值占位 (us)
 t_prog_typ_us = 335.0      # YMTC TLC tPROG 典型值 (us)
 t_prog_max_us = 700.0      # YMTC TLC tPROG 最大值 (us)
+t_cbsy_typ_us = 15.0       # Cache Program (8015) tCBSY 典型值占位 (us)
+t_cbsy_max_us = 30.0       # Cache Program (8015) tCBSY 最大值占位 (us)
 t_bers_typ_us = 7000.0     # YMTC TLC tBERS 典型值 (7 ms = 7000 us)
 t_bers_max_us = 16000.0    # YMTC TLC tBERS 最大值 (16 ms = 16000 us)
 bus_xfer_read_us = 0.0     # 可选：单次读占用 CH 总线时间 (us)

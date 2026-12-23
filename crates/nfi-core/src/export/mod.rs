@@ -10,6 +10,11 @@ pub trait NfiExporter {
     /// Optionally notify the exporter of the current host command arrival timestamp (microseconds).
     #[inline]
     fn set_arrival_time_us(&mut self, _us: f64) {}
+    /// Optional flush barrier (e.g. invoked on `SYNCHRONIZE CACHE`) to finalize staged command groups.
+    #[inline]
+    fn flush_barrier(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn write_cmd(&mut self, cmd: &NfiCommand) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
 }
@@ -18,6 +23,11 @@ impl<E: NfiExporter + ?Sized> NfiExporter for &mut E {
     #[inline]
     fn set_arrival_time_us(&mut self, us: f64) {
         (**self).set_arrival_time_us(us);
+    }
+
+    #[inline]
+    fn flush_barrier(&mut self) -> Result<()> {
+        (**self).flush_barrier()
     }
 
     #[inline]
@@ -88,6 +98,11 @@ impl<E: NfiExporter> NfiExporter for PreviewTeeExporter<E> {
     #[inline]
     fn set_arrival_time_us(&mut self, us: f64) {
         self.inner.set_arrival_time_us(us);
+    }
+
+    #[inline]
+    fn flush_barrier(&mut self) -> Result<()> {
+        self.inner.flush_barrier()
     }
 
     #[inline]

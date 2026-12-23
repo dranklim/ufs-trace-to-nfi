@@ -115,9 +115,21 @@ struct Cli {
     #[arg(long)]
     split_export_csv: bool,
 
-    /// Enable NFI active flow-control & busy/idle window scheduler
+    /// Enable Partial Read (4KB / 8KB within a 16KB page -> PARTIAL_READ)
+    #[arg(long)]
+    enable_partial_read: bool,
+
+    /// Enable Cache Program (consecutive chainable MP writes on same Die -> 8015)
+    #[arg(long)]
+    enable_cache_program: bool,
+
+    /// Enable NFI flow-control & timing sequence analyzer (default passive observe mode)
     #[arg(long)]
     fc_enable: bool,
+
+    /// Switch flow-control from passive observe mode to active backpressure blocking
+    #[arg(long)]
+    fc_active_block: bool,
 
     /// Global in-flight NFI command limit across all Dies (NFI-side resource; e.g. 256 or 512)
     #[arg(long)]
@@ -139,9 +151,17 @@ struct Cli {
     #[arg(long)]
     fc_tr_us: Option<f64>,
 
+    /// Override active Partial Read tR_partial (us)
+    #[arg(long)]
+    fc_tr_partial_us: Option<f64>,
+
     /// Override active TLC tPROG (us)
     #[arg(long)]
     fc_tprog_us: Option<f64>,
+
+    /// Override active Cache Program tCBSY (us)
+    #[arg(long)]
+    fc_tcbsy_us: Option<f64>,
 
     /// Override active TLC tBERS (us)
     #[arg(long)]
@@ -192,9 +212,20 @@ fn main() -> Result<()> {
             .context("invalid segmentation configuration")?;
     }
 
+    if cli.enable_partial_read {
+        cfg.ftl.enable_partial_read = true;
+    }
+    if cli.enable_cache_program {
+        cfg.ftl.enable_cache_program = true;
+    }
+
     let mut fc_overridden = false;
     if cli.fc_enable {
         cfg.nfi.flow_control.enabled = true;
+        fc_overridden = true;
+    }
+    if cli.fc_active_block {
+        cfg.nfi.flow_control.array_timing_blocks_issue = true;
         fc_overridden = true;
     }
     if let Some(cap) = cli.fc_global_cap {
@@ -220,10 +251,24 @@ fn main() -> Result<()> {
         }
         fc_overridden = true;
     }
+    if let Some(trp) = cli.fc_tr_partial_us {
+        match cfg.nfi.flow_control.timing_corner {
+            TimingCorner::Typical => cfg.nfi.flow_control.t_r_partial_typ_us = trp,
+            TimingCorner::Max => cfg.nfi.flow_control.t_r_partial_max_us = trp,
+        }
+        fc_overridden = true;
+    }
     if let Some(tp) = cli.fc_tprog_us {
         match cfg.nfi.flow_control.timing_corner {
             TimingCorner::Typical => cfg.nfi.flow_control.t_prog_typ_us = tp,
             TimingCorner::Max => cfg.nfi.flow_control.t_prog_max_us = tp,
+        }
+        fc_overridden = true;
+    }
+    if let Some(tc) = cli.fc_tcbsy_us {
+        match cfg.nfi.flow_control.timing_corner {
+            TimingCorner::Typical => cfg.nfi.flow_control.t_cbsy_typ_us = tc,
+            TimingCorner::Max => cfg.nfi.flow_control.t_cbsy_max_us = tc,
         }
         fc_overridden = true;
     }

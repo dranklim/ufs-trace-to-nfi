@@ -370,6 +370,18 @@
   .b-read { background: rgba(59, 130, 246, 0.2); color: #93c5fd; }
   .b-prog { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
   .b-prog-end { background: rgba(6, 182, 212, 0.22); color: #67e8f9; }
+  .b-prog-cache { background: rgba(132, 204, 22, 0.22); color: #bef264; border: 1px solid rgba(132, 204, 22, 0.4); }
+  .b-partial { background: rgba(14, 165, 233, 0.22); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.45); }
+  .fc-policy-box {
+    background: rgba(59, 130, 246, 0.08);
+    border: 1px solid rgba(59, 130, 246, 0.28);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    font-size: 12px;
+  }
+  .fc-policy-box ul { margin: 6px 0 0 18px; padding: 0; line-height: 1.55; color: #dbeafe; }
+  .seq-svg-wrap { overflow-x: auto; background: #0a1020; border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
   .b-erase { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
   .b-cmd { background: #1e293b; color: #f8fafc; border: 1px solid #334155; }
   .b-src-host { background: rgba(59, 130, 246, 0.18); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
@@ -579,6 +591,10 @@
         <label class="checkbox-row"><input type="checkbox" id="qErase" onchange="syncQuickBoolToToml('erase_on_new_block', this.checked)" /> 换块发 Erase</label>
         <label class="checkbox-row"><input type="checkbox" id="qDout" onchange="syncQuickBoolToToml('emit_read_data_out', this.checked)" /> 拆出 05E0 行</label>
       </div>
+      <div class="grid-2" style="margin-bottom:8px;">
+        <label class="checkbox-row" title="单 16KB Page 内读 4KB / 8KB 时生成 PARTIAL_READ 并使用独立 tR_partial"><input type="checkbox" id="qPartialRead" onchange="syncQuickBoolToToml('enable_partial_read', this.checked)" /> Partial Read (4K/8K)</label>
+        <label class="checkbox-row" title="同 Die 同 Block 不同 WL 的连续 MP 写将前组 8010 升级为 8015 并使用 tCBSY"><input type="checkbox" id="qCacheProg" onchange="syncQuickBoolToToml('enable_cache_program', this.checked)" /> Cache Program (8015)</label>
+      </div>
 
       <label>完整 TOML（支持直接编辑 32 段 page2wl_rules 与指令前缀）</label>
       <textarea id="tomlEditor" spellcheck="false"></textarea>
@@ -632,9 +648,16 @@
         <span class="hint">Die通道 · 2CH并行</span>
       </div>
       <label class="checkbox-row" style="margin-bottom:8px;">
-        <input type="checkbox" id="fcEnabled" onchange="toggleFcInputs()" /> 启用主动流控与忙闲窗口调度
+        <input type="checkbox" id="fcEnabled" onchange="toggleFcInputs()" /> 启用流控与时序序列分析
       </label>
       <div id="fcWrap" style="display:none;">
+        <div style="margin-bottom:8px;">
+          <label>流控模式</label>
+          <select id="fcTimingMode">
+            <option value="observe" selected>观察/反推模式（tPROG/tBERS 不阻塞下发，画序列图并反推策略）</option>
+            <option value="active">主动反压模式（按水线与忙闲窗口阻塞下发）</option>
+          </select>
+        </div>
         <div class="grid-3" style="margin-bottom:8px;">
           <div>
             <label title="NFI 侧全局在飞命令上限（常用 256 / 512）">NFI 全局上限</label>
@@ -661,8 +684,16 @@
           <div><label>tR Max (us)</label><input type="number" id="fcTrMax" min="0" step="any" value="23" /></div>
         </div>
         <div class="grid-2" style="margin-bottom:6px;">
+          <div><label>tR_partial Typ (us)</label><input type="number" id="fcTrpTyp" min="0" step="any" value="15" /></div>
+          <div><label>tR_partial Max (us)</label><input type="number" id="fcTrpMax" min="0" step="any" value="16" /></div>
+        </div>
+        <div class="grid-2" style="margin-bottom:6px;">
           <div><label>tPROG Typ (us)</label><input type="number" id="fcTprogTyp" min="0" step="any" value="335" /></div>
           <div><label>tPROG Max (us)</label><input type="number" id="fcTprogMax" min="0" step="any" value="700" /></div>
+        </div>
+        <div class="grid-2" style="margin-bottom:6px;">
+          <div><label>tCBSY Typ (us)</label><input type="number" id="fcTcbsyTyp" min="0" step="any" value="15" /></div>
+          <div><label>tCBSY Max (us)</label><input type="number" id="fcTcbsyMax" min="0" step="any" value="30" /></div>
         </div>
         <div class="grid-2" style="margin-bottom:6px;">
           <div><label>tBERS Typ (us)</label><input type="number" id="fcTbersTyp" min="0" step="any" value="7000" /></div>
@@ -732,6 +763,30 @@
           <span class="hint" id="fcTimingHint"></span>
         </div>
         <div class="kpi-grid" id="fcKpiGrid" style="margin-bottom:12px;"></div>
+        <div class="fc-policy-box" id="fcPolicyBox" style="display:none;"></div>
+        <div style="margin-bottom:14px;" id="fcSeqWrap">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+            <span style="font-size:11px;color:var(--muted);">Per-Die 实际序列图 / 甘特图（按 NFI 命令下发顺序投影真实窗口）</span>
+            <div class="row auto" style="gap:8px;align-items:center;font-size:11px;">
+              <label class="checkbox-row" style="font-size:11px;"><input type="checkbox" id="seqCompressGap" checked onchange="renderFcTimeline()" /> 压缩空闲间隙</label>
+              <span>起始组</span><input type="number" id="seqStartIdx" min="0" value="0" style="width:68px;padding:2px 6px;font-size:11px;" onchange="renderFcTimeline()" />
+              <span>组数</span><select id="seqCount" style="width:72px;padding:2px 6px;font-size:11px;" onchange="renderFcTimeline()">
+                <option value="60">60</option>
+                <option value="120" selected>120</option>
+                <option value="240">240</option>
+                <option value="500">500</option>
+              </select>
+            </div>
+          </div>
+          <div class="legend" style="margin-bottom:6px;">
+            <span><i class="dot" style="background:#3b82f6"></i>AIPR / 普通读</span>
+            <span><i class="dot" style="background:#38bdf8"></i>Partial Read (4K/8K)</span>
+            <span><i class="dot" style="background:#10b981"></i>MP_PROG_LAST (8010)</span>
+            <span><i class="dot" style="background:#a3e635"></i>MP_PROG_CACHE (8015)</span>
+            <span><i class="dot" style="background:#f59e0b"></i>MP_ERASE (60D0)</span>
+          </div>
+          <div class="seq-svg-wrap" id="fcTimelineSvg"></div>
+        </div>
         <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">NFI 流控池内的命令来源统计拆解（同一套流控池，按命令来源分类统计，并非独立 Host 流控）</div>
         <div class="table-wrap" style="margin-bottom:12px;">
           <table class="cmd-table">
@@ -1000,17 +1055,24 @@ function loadProfileIntoEditor(p) {
     document.getElementById('qColdPolicy').value = p.config.ftl.cold_read_policy;
     document.getElementById('qErase').checked = !!p.config.ftl.erase_on_new_block;
     document.getElementById('qDout').checked = !!p.config.ftl.emit_read_data_out;
+    document.getElementById('qPartialRead').checked = !!p.config.ftl.enable_partial_read;
+    document.getElementById('qCacheProg').checked = !!p.config.ftl.enable_cache_program;
     const fc = p.config.nfi?.flow_control;
     if (fc) {
       document.getElementById('fcEnabled').checked = !!fc.enabled;
+      document.getElementById('fcTimingMode').value = fc.array_timing_blocks_issue ? 'active' : 'observe';
       document.getElementById('fcMaxGlobal').value = fc.max_global_cmds ?? 256;
       document.getElementById('fcMaxDieChDepth').value = fc.max_die_channel_depth ?? 64;
       document.getElementById('fcMaxDie').value = fc.max_die_cmds ?? 18;
       document.getElementById('fcCorner').value = fc.timing_corner || 'typical';
       document.getElementById('fcTrTyp').value = fc.t_r_typ_us ?? 22;
       document.getElementById('fcTrMax').value = fc.t_r_max_us ?? 23;
+      document.getElementById('fcTrpTyp').value = fc.t_r_partial_typ_us ?? 15;
+      document.getElementById('fcTrpMax').value = fc.t_r_partial_max_us ?? 16;
       document.getElementById('fcTprogTyp').value = fc.t_prog_typ_us ?? 335;
       document.getElementById('fcTprogMax').value = fc.t_prog_max_us ?? 700;
+      document.getElementById('fcTcbsyTyp').value = fc.t_cbsy_typ_us ?? 15;
+      document.getElementById('fcTcbsyMax').value = fc.t_cbsy_max_us ?? 30;
       document.getElementById('fcTbersTyp').value = fc.t_bers_typ_us ?? 7000;
       document.getElementById('fcTbersMax').value = fc.t_bers_max_us ?? 16000;
       document.getElementById('fcBusR').value = fc.bus_xfer_read_us ?? 0;
@@ -1192,7 +1254,10 @@ async function runSimulation() {
     idle_gap_ms: Number.isFinite(idleGapRaw) && idleGapRaw > 0 ? idleGapRaw : 100,
     manual_ranges: splitMode === 'manual_ranges' ? document.getElementById('manualRanges').value : '',
     split_csv_files: splitMode !== 'none' && document.getElementById('splitCsvFiles').checked,
+    enable_partial_read: document.getElementById('qPartialRead').checked,
+    enable_cache_program: document.getElementById('qCacheProg').checked,
     fc_enabled: document.getElementById('fcEnabled').checked,
+    fc_array_timing_blocks_issue: document.getElementById('fcTimingMode').value === 'active',
     fc_max_global_cmds: Number(document.getElementById('fcMaxGlobal').value) || 256,
     fc_max_die_channel_depth: Number(document.getElementById('fcMaxDieChDepth').value) || 64,
     fc_max_die_cmds: (() => { const v = Number(document.getElementById('fcMaxDie').value); return Number.isFinite(v) && v >= 0 ? v : 18; })(),
@@ -1201,8 +1266,12 @@ async function runSimulation() {
     fc_timing_corner: document.getElementById('fcCorner').value,
     fc_t_r_typ_us: Number(document.getElementById('fcTrTyp').value),
     fc_t_r_max_us: Number(document.getElementById('fcTrMax').value),
+    fc_t_r_partial_typ_us: Number(document.getElementById('fcTrpTyp').value),
+    fc_t_r_partial_max_us: Number(document.getElementById('fcTrpMax').value),
     fc_t_prog_typ_us: Number(document.getElementById('fcTprogTyp').value),
     fc_t_prog_max_us: Number(document.getElementById('fcTprogMax').value),
+    fc_t_cbsy_typ_us: Number(document.getElementById('fcTcbsyTyp').value),
+    fc_t_cbsy_max_us: Number(document.getElementById('fcTcbsyMax').value),
     fc_t_bers_typ_us: Number(document.getElementById('fcTbersTyp').value),
     fc_t_bers_max_us: Number(document.getElementById('fcTbersMax').value),
     fc_bus_xfer_read_us: Number(document.getElementById('fcBusR').value) || 0,
@@ -1346,10 +1415,11 @@ function renderFlowControl(job) {
   const numDieCh = fc.num_die_channels ?? (fc.per_die || []).length;
   const maxDieChDepth = fc.max_die_channel_depth ?? 64;
   const dieCapLabel = fc.max_die_cmds > 0 ? `单Die在飞 ${fc.max_die_cmds}` : '单Die在飞 不限';
+  const modeLabel = fc.array_timing_blocks_issue ? '主动反压模式' : '观察/反推模式（不阻塞下发）';
   document.getElementById('fcMeta').textContent =
-    `(${fc.timing_corner} · FTL通道 ${numDieCh}×${maxDieChDepth} · NFI全局 ${fc.max_global_cmds} / ${dieCapLabel} · ${fc.bypass_blocked_die ? '满Die绕过' : '严格阻塞'} · ${fc.use_send_time ? '按send_time' : '极限背压'})`;
+    `(${modeLabel} · ${fc.timing_corner} · FTL通道 ${numDieCh}×${maxDieChDepth} · NFI全局 ${fc.max_global_cmds} / ${dieCapLabel} · ${fc.bypass_blocked_die ? '满Die绕过' : '严格阻塞'} · ${fc.use_send_time ? '按send_time' : '极限背压'})`;
   document.getElementById('fcTimingHint').textContent =
-    `tR=${fc.t_r_us}us · tPROG=${fc.t_prog_us}us · tBERS=${(fc.t_bers_us / 1000).toFixed(1)}ms`;
+    `tR=${fc.t_r_us}us · tRp=${fc.t_r_partial_us ?? 15}us · tPROG=${fc.t_prog_us}us · tCBSY=${fc.t_cbsy_us ?? 15}us · tBERS=${(fc.t_bers_us / 1000).toFixed(1)}ms`;
 
   const peakPct = ((fc.peak_global_inflight / Math.max(1, fc.max_global_cmds)) * 100).toFixed(1);
   const totalChCap = Math.max(1, numDieCh * maxDieChDepth);
@@ -1449,6 +1519,124 @@ function renderFlowControl(job) {
     </tr>
   `;
   }).join('');
+
+  const pol = fc.inferred_policy;
+  const polBox = document.getElementById('fcPolicyBox');
+  if (pol && Array.isArray(pol.recommendations) && pol.recommendations.length > 0) {
+    polBox.style.display = 'block';
+    polBox.innerHTML = `<div style="font-weight:600;color:#93c5fd;">反推 NFI 流控策略建议 <span class="hint">（推荐：全局 ${pol.recommended_global_cap} · 单 Die ${pol.recommended_die_cap} · 通道深度 ${pol.recommended_die_ch_depth}）</span></div>` +
+      `<ul>${pol.recommendations.map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>`;
+  } else {
+    polBox.style.display = 'none';
+  }
+
+  STATE.fcTimeline = job.fc_timeline || [];
+  renderFcTimeline();
+}
+
+function renderFcTimeline() {
+  const wrap = document.getElementById('fcSeqWrap');
+  const box = document.getElementById('fcTimelineSvg');
+  const all = STATE.fcTimeline || [];
+  if (!all.length) {
+    wrap.style.display = 'none';
+    return;
+  }
+  wrap.style.display = 'block';
+  const startIdx = Math.max(0, Math.min(all.length - 1, Number(document.getElementById('seqStartIdx')?.value) || 0));
+  const count = Number(document.getElementById('seqCount')?.value) || 120;
+  const slice = all.slice(startIdx, startIdx + count);
+  const compress = document.getElementById('seqCompressGap')?.checked !== false;
+
+  const dieLabels = [...new Set(slice.map(s => s.die_label))].sort();
+  const labelW = 104, rowH = 22, topPad = 24, botPad = 22, rightPad = 20;
+  const chartW = 920;
+  const svgW = labelW + chartW + rightPad;
+  const svgH = topPad + dieLabels.length * rowH + botPad;
+
+  const colorFor = (op) => {
+    if (op === 'PARTIAL_READ') return '#38bdf8';
+    if (op.includes('READ')) return '#3b82f6';
+    if (op === 'MP_PROG_CACHE') return '#a3e635';
+    if (op.includes('PROG')) return '#10b981';
+    if (op.includes('ERASE')) return '#f59e0b';
+    return '#94a3b8';
+  };
+
+  let mapX;
+  let axisTicks = [];
+  if (compress) {
+    // Merge busy intervals to compute compressed coordinate axis so 22us reads & 7ms erases remain visible
+    const pts = [];
+    const sorted = slice.slice().sort((a, b) => a.issue_us - b.issue_us);
+    let curX = 0;
+    let lastEnd = sorted[0].issue_us;
+    const maxRealGap = 40; // cap idle gap display at 40 us equivalent
+    const mapPoint = (t) => {
+      for (const seg of pts) {
+        if (t <= seg.end) {
+          return seg.x0 + Math.max(0, t - seg.start);
+        }
+      }
+      return curX;
+    };
+    const merged = [];
+    for (const s of sorted) {
+      if (!merged.length || s.issue_us > merged[merged.length - 1].end) {
+        merged.push({ start: s.issue_us, end: Math.max(s.done_us, s.issue_us + 2) });
+      } else {
+        merged[merged.length - 1].end = Math.max(merged[merged.length - 1].end, s.done_us, s.issue_us + 2);
+      }
+    }
+    for (const m of merged) {
+      const gap = Math.max(0, m.start - lastEnd);
+      if (gap > 0) curX += Math.min(gap, maxRealGap);
+      pts.push({ start: m.start, end: m.end, x0: curX });
+      curX += Math.max(2, m.end - m.start);
+      lastEnd = m.end;
+    }
+    const total = Math.max(1, curX);
+    mapX = (t) => labelW + (mapPoint(t) / total) * chartW;
+    axisTicks = [0, 0.25, 0.5, 0.75, 1].map(f => ({
+      x: labelW + f * chartW,
+      label: `${(slice[Math.min(slice.length - 1, Math.floor(f * (slice.length - 1)))].issue_us / 1000).toFixed(2)}ms`
+    }));
+  } else {
+    const tMin = Math.min(...slice.map(s => s.issue_us));
+    const tMax = Math.max(tMin + 1, ...slice.map(s => s.done_us));
+    const span = tMax - tMin;
+    mapX = (t) => labelW + ((t - tMin) / span) * chartW;
+    axisTicks = [0, 0.25, 0.5, 0.75, 1].map(f => ({
+      x: labelW + f * chartW,
+      label: `${((tMin + f * span) / 1000).toFixed(2)}ms`
+    }));
+  }
+
+  let svg = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" xmlns="http://www.w3.org/2000/svg" style="font-family:var(--mono);font-size:10px;">`;
+  for (const tk of axisTicks) {
+    svg += `<line x1="${tk.x.toFixed(1)}" y1="${topPad - 4}" x2="${tk.x.toFixed(1)}" y2="${svgH - botPad}" stroke="#1e293b" stroke-dasharray="2,2"/>`;
+    svg += `<text x="${tk.x.toFixed(1)}" y="${svgH - 6}" fill="#64748b" text-anchor="middle">${tk.label}</text>`;
+  }
+  dieLabels.forEach((lbl, ri) => {
+    const y = topPad + ri * rowH;
+    svg += `<rect x="${labelW}" y="${y}" width="${chartW}" height="${rowH}" fill="${ri % 2 === 0 ? 'rgba(15,23,42,0.45)' : 'rgba(30,41,59,0.22)'}"/>`;
+    svg += `<text x="${labelW - 8}" y="${y + rowH / 2 + 3.5}" fill="#cbd5e1" text-anchor="end">${escapeHtml(lbl)}</text>`;
+  });
+  for (const s of slice) {
+    const ri = dieLabels.indexOf(s.die_label);
+    const y = topPad + ri * rowH + 4;
+    const x1 = mapX(s.issue_us);
+    const x2 = mapX(Math.max(s.done_us, s.issue_us + 1));
+    const w = Math.max(2.5, x2 - x1);
+    const dur = (s.done_us - s.issue_us).toFixed(1);
+    const tip = `#${s.seq_id} ${s.op_type} (${s.nand_cmd}) [${s.cmd_source}] | ${s.die_label} | ${s.slots}行 | ${s.issue_us.toFixed(1)} → ${s.done_us.toFixed(1)} us (${dur} us)`;
+    svg += `<rect x="${x1.toFixed(1)}" y="${y}" width="${w.toFixed(1)}" height="${rowH - 8}" rx="2" fill="${colorFor(s.op_type)}" fill-opacity="0.86"><title>${escapeHtml(tip)}</title></rect>`;
+  }
+  svg += `</svg>`;
+  if (all.length > count) {
+    svg += `<div style="font-size:10.5px;color:var(--muted);margin-top:4px;">显示第 ${startIdx}~${startIdx + slice.length - 1} 组（共捕获前 ${all.length} 组）；可调整「起始组 / 组数」查看其他窗口。</div>`;
+  }
+  box.innerHTML = svg;
 }
 
 function renderSegments(job) {
@@ -1805,8 +1993,10 @@ function renderCmdTable() {
   const start = STATE.page * STATE.pageSize;
   const slice = STATE.filteredCmds.slice(start, start + STATE.pageSize);
   const badgeCls = (op) => {
+    if (op === 'PARTIAL_READ') return 'b-partial';
     if (op.includes('READ')) return 'b-read';
     if (op.includes('ERASE')) return 'b-erase';
+    if (op === 'MP_PROG_CACHE') return 'b-prog-cache';
     if (op.includes('PAGE_END')) return 'b-prog-end';
     return 'b-prog';
   };

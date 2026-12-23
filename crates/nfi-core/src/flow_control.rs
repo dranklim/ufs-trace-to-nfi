@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::SimConfig;
 use crate::error::{CoreError, Result};
 use crate::export::NfiExporter;
-use crate::nfi::cmd_gen::{CmdSource, NfiCommand, NfiOpType};
+use crate::nfi::cmd_gen::{CmdSource, NfiCommand, NfiOpCategory, NfiOpType};
 
 const MAX_PENDING_LOOKAHEAD: usize = 2048;
 
@@ -35,6 +35,11 @@ pub struct FlowControlConfig {
     /// Enable flow-control & busy/idle window scheduling (default false for pure logical mode).
     #[serde(default)]
     pub enabled: bool,
+    /// When false (default, passive observe mode), tR/tR_partial/tPROG/tCBSY/tBERS do NOT block
+    /// or reorder NFI command issuance; instead they project a sequence timeline and infer
+    /// recommended flow-control limits. Set true for active backpressure simulation.
+    #[serde(default)]
+    pub array_timing_blocks_issue: bool,
     /// Global in-flight NFI command limit across all Dies (NFI-side resource; default 256, max typical 512).
     #[serde(default = "default_max_global_cmds")]
     pub max_global_cmds: usize,
@@ -57,12 +62,24 @@ pub struct FlowControlConfig {
     /// TLC read array busy time tR (max, us). YMTC default: 23 us.
     #[serde(default = "default_tr_max_us")]
     pub t_r_max_us: f64,
+    /// Partial Read (4KB / 8KB) array busy time tR_partial (typical, us). Placeholder default: 15 us.
+    #[serde(default = "default_tr_partial_typ_us")]
+    pub t_r_partial_typ_us: f64,
+    /// Partial Read (4KB / 8KB) array busy time tR_partial (max, us). Placeholder default: 16 us.
+    #[serde(default = "default_tr_partial_max_us")]
+    pub t_r_partial_max_us: f64,
     /// TLC program array busy time tPROG (typical, us). YMTC default: 335 us.
     #[serde(default = "default_tprog_typ_us")]
     pub t_prog_typ_us: f64,
     /// TLC program array busy time tPROG (max, us). YMTC default: 700 us.
     #[serde(default = "default_tprog_max_us")]
     pub t_prog_max_us: f64,
+    /// Cache Program (8015) busy time tCBSY (typical, us). Placeholder default: 15 us.
+    #[serde(default = "default_tcbsy_typ_us")]
+    pub t_cbsy_typ_us: f64,
+    /// Cache Program (8015) busy time tCBSY (max, us). Placeholder default: 30 us.
+    #[serde(default = "default_tcbsy_max_us")]
+    pub t_cbsy_max_us: f64,
     /// TLC erase array busy time tBERS (typical, us). YMTC default: 7000 us (7 ms).
     #[serde(default = "default_tbers_typ_us")]
     pub t_bers_typ_us: f64,
@@ -101,11 +118,23 @@ fn default_tr_typ_us() -> f64 {
 fn default_tr_max_us() -> f64 {
     23.0
 }
+fn default_tr_partial_typ_us() -> f64 {
+    15.0
+}
+fn default_tr_partial_max_us() -> f64 {
+    16.0
+}
 fn default_tprog_typ_us() -> f64 {
     335.0
 }
 fn default_tprog_max_us() -> f64 {
     700.0
+}
+fn default_tcbsy_typ_us() -> f64 {
+    15.0
+}
+fn default_tcbsy_max_us() -> f64 {
+    30.0
 }
 fn default_tbers_typ_us() -> f64 {
     7_000.0
@@ -118,6 +147,7 @@ impl Default for FlowControlConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            array_timing_blocks_issue: false,
             max_global_cmds: default_max_global_cmds(),
             max_die_channel_depth: default_max_die_channel_depth(),
             max_die_cmds: default_max_die_cmds(),
@@ -125,8 +155,12 @@ impl Default for FlowControlConfig {
             timing_corner: TimingCorner::Typical,
             t_r_typ_us: default_tr_typ_us(),
             t_r_max_us: default_tr_max_us(),
+            t_r_partial_typ_us: default_tr_partial_typ_us(),
+            t_r_partial_max_us: default_tr_partial_max_us(),
             t_prog_typ_us: default_tprog_typ_us(),
             t_prog_max_us: default_tprog_max_us(),
+            t_cbsy_typ_us: default_tcbsy_typ_us(),
+            t_cbsy_max_us: default_tcbsy_max_us(),
             t_bers_typ_us: default_tbers_typ_us(),
             t_bers_max_us: default_tbers_max_us(),
             bus_xfer_read_us: 0.0,
@@ -147,10 +181,26 @@ impl FlowControlConfig {
     }
 
     #[inline]
+    pub fn effective_tr_partial_us(&self) -> f64 {
+        match self.timing_corner {
+            TimingCorner::Typical => self.t_r_partial_typ_us,
+            TimingCorner::Max => self.t_r_partial_max_us,
+        }
+    }
+
+    #[inline]
     pub fn effective_tprog_us(&self) -> f64 {
         match self.timing_corner {
             TimingCorner::Typical => self.t_prog_typ_us,
             TimingCorner::Max => self.t_prog_max_us,
+        }
+    }
+
+    #[inline]
+    pub fn effective_tcbsy_us(&self) -> f64 {
+        match self.timing_corner {
+            TimingCorner::Typical => self.t_cbsy_typ_us,
+            TimingCorner::Max => self.t_cbsy_max_us,
         }
     }
 
@@ -176,8 +226,12 @@ impl FlowControlConfig {
         for (name, val) in [
             ("t_r_typ_us", self.t_r_typ_us),
             ("t_r_max_us", self.t_r_max_us),
+            ("t_r_partial_typ_us", self.t_r_partial_typ_us),
+            ("t_r_partial_max_us", self.t_r_partial_max_us),
             ("t_prog_typ_us", self.t_prog_typ_us),
             ("t_prog_max_us", self.t_prog_max_us),
+            ("t_cbsy_typ_us", self.t_cbsy_typ_us),
+            ("t_cbsy_max_us", self.t_cbsy_max_us),
             ("t_bers_typ_us", self.t_bers_typ_us),
             ("t_bers_max_us", self.t_bers_max_us),
             ("bus_xfer_read_us", self.bus_xfer_read_us),
@@ -231,9 +285,44 @@ pub struct SourceFcStats {
     pub sum_array_busy_us: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineSpan {
+    pub seq_id: u64,
+    pub die_idx: usize,
+    pub die_label: String,
+    pub ch: u16,
+    pub op_type: String,
+    pub nand_cmd: String,
+    pub cmd_source: String,
+    pub slots: usize,
+    pub issue_us: f64,
+    pub done_us: f64,
+    pub bus_xfer_us: f64,
+    pub array_busy_us: f64,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct InferredFcPolicy {
+    pub mode: String,
+    pub observed_peak_global_inflight: usize,
+    pub observed_peak_die_inflight: usize,
+    pub observed_max_concurrent_prog_dies: usize,
+    pub observed_max_concurrent_erase_dies: usize,
+    pub same_die_read_during_prog: u64,
+    pub same_die_read_during_erase: u64,
+    pub same_die_write_during_erase: u64,
+    pub same_die_prog_during_prog: u64,
+    pub recommended_global_cap: usize,
+    pub recommended_die_cap: usize,
+    pub recommended_die_ch_depth: usize,
+    pub hotspot_die: String,
+    pub recommendations: Vec<String>,
+}
+
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct FlowControlStats {
     pub enabled: bool,
+    pub array_timing_blocks_issue: bool,
     pub timing_corner: String,
     pub num_die_channels: usize,
     pub max_die_channel_depth: usize,
@@ -246,7 +335,9 @@ pub struct FlowControlStats {
     pub bypass_blocked_die: bool,
     pub use_send_time: bool,
     pub t_r_us: f64,
+    pub t_r_partial_us: f64,
     pub t_prog_us: f64,
+    pub t_cbsy_us: f64,
     pub t_bers_us: f64,
     pub bus_xfer_read_us: f64,
     pub bus_xfer_prog_us: f64,
@@ -268,6 +359,7 @@ pub struct FlowControlStats {
     pub ftl: SourceFcStats,
     pub per_channel: Vec<ChannelFcStats>,
     pub per_die: Vec<DieFcStats>,
+    pub inferred_policy: InferredFcPolicy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -277,6 +369,8 @@ struct CompletionEvent {
     die_idx: usize,
     seq_id: u64,
     slots: usize,
+    op_cat: NfiOpCategory,
+    has_array_busy: bool,
 }
 
 impl PartialEq for CompletionEvent {
@@ -314,6 +408,8 @@ struct PendingGroup {
     ch: usize,
     die_idx: usize,
     source: CmdSource,
+    op_type: NfiOpType,
+    nand_cmd: String,
     arrival_us: f64,
     ch_enter_us: f64,
     op_busy_us: f64,
@@ -374,7 +470,9 @@ pub struct FlowControlExporter<E: NfiExporter> {
     ces_per_channel: usize,
     dies_per_ce: usize,
     t_r_us: f64,
+    t_r_partial_us: f64,
     t_prog_us: f64,
+    t_cbsy_us: f64,
     t_bers_us: f64,
     t0_us: Option<f64>,
     cur_arrival_us: f64,
@@ -394,6 +492,18 @@ pub struct FlowControlExporter<E: NfiExporter> {
     ftl_ch_wait_us: f64,
     nfi_wait_us: f64,
     die_inflight: Vec<usize>,
+    die_active_progs: Vec<usize>,
+    die_active_erases: Vec<usize>,
+    concurrent_prog_dies: usize,
+    max_concurrent_prog_dies: usize,
+    concurrent_erase_dies: usize,
+    max_concurrent_erase_dies: usize,
+    same_die_read_during_prog: u64,
+    same_die_read_during_erase: u64,
+    same_die_write_during_erase: u64,
+    same_die_prog_during_prog: u64,
+    capture_timeline_limit: usize,
+    timeline_spans: Vec<TimelineSpan>,
     die_intervals: Vec<IntervalTracker>,
     die_stats: Vec<DieFcStats>,
     staging_groups: HashMap<u64, Vec<NfiCommand>>,
@@ -440,7 +550,9 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         }
 
         let t_r_us = fc.effective_tr_us();
+        let t_r_partial_us = fc.effective_tr_partial_us();
         let t_prog_us = fc.effective_tprog_us();
+        let t_cbsy_us = fc.effective_tcbsy_us();
         let t_bers_us = fc.effective_tbers_us();
 
         Self {
@@ -449,7 +561,9 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             ces_per_channel,
             dies_per_ce,
             t_r_us,
+            t_r_partial_us,
             t_prog_us,
+            t_cbsy_us,
             t_bers_us,
             t0_us: None,
             cur_arrival_us: 0.0,
@@ -469,6 +583,18 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             ftl_ch_wait_us: 0.0,
             nfi_wait_us: 0.0,
             die_inflight: vec![0; total_dies],
+            die_active_progs: vec![0; total_dies],
+            die_active_erases: vec![0; total_dies],
+            concurrent_prog_dies: 0,
+            max_concurrent_prog_dies: 0,
+            concurrent_erase_dies: 0,
+            max_concurrent_erase_dies: 0,
+            same_die_read_during_prog: 0,
+            same_die_read_during_erase: 0,
+            same_die_write_during_erase: 0,
+            same_die_prog_during_prog: 0,
+            capture_timeline_limit: 0,
+            timeline_spans: Vec::new(),
             die_intervals: (0..total_dies).map(|_| IntervalTracker::default()).collect(),
             die_stats,
             staging_groups: HashMap::new(),
@@ -488,6 +614,15 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         }
     }
 
+    pub fn with_timeline_limit(mut self, limit: usize) -> Self {
+        self.capture_timeline_limit = limit;
+        self
+    }
+
+    pub fn take_timeline(&mut self) -> Vec<TimelineSpan> {
+        std::mem::take(&mut self.timeline_spans)
+    }
+
     #[inline]
     fn die_index(&self, ch: u16, ce: u16, die: u16) -> usize {
         ((ch as usize) * self.ces_per_channel + (ce as usize)) * self.dies_per_ce + (die as usize)
@@ -499,9 +634,11 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             NfiOpType::AiprRead | NfiOpType::SingleRead | NfiOpType::MpReadLast => {
                 (self.t_r_us, self.cfg.bus_xfer_read_us)
             }
+            NfiOpType::PartialRead => (self.t_r_partial_us, self.cfg.bus_xfer_read_us),
             NfiOpType::MpProgLast | NfiOpType::SingleProg => {
                 (self.t_prog_us, self.cfg.bus_xfer_prog_us)
             }
+            NfiOpType::MpProgCache => (self.t_cbsy_us, self.cfg.bus_xfer_prog_us),
             NfiOpType::MpEraseLast | NfiOpType::SingleErase => {
                 (self.t_bers_us, self.cfg.bus_xfer_erase_us)
             }
@@ -530,10 +667,35 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         self.ch_intervals[ev.ch].on_done(ev.done_us, ev.slots);
         self.die_inflight[ev.die_idx] = self.die_inflight[ev.die_idx].saturating_sub(ev.slots);
         self.die_intervals[ev.die_idx].on_done(ev.done_us, ev.slots);
+        if ev.has_array_busy {
+            match ev.op_cat {
+                NfiOpCategory::Program => {
+                    if self.die_active_progs[ev.die_idx] > 0 {
+                        self.die_active_progs[ev.die_idx] -= 1;
+                        if self.die_active_progs[ev.die_idx] == 0 {
+                            self.concurrent_prog_dies = self.concurrent_prog_dies.saturating_sub(1);
+                        }
+                    }
+                }
+                NfiOpCategory::Erase => {
+                    if self.die_active_erases[ev.die_idx] > 0 {
+                        self.die_active_erases[ev.die_idx] -= 1;
+                        if self.die_active_erases[ev.die_idx] == 0 {
+                            self.concurrent_erase_dies =
+                                self.concurrent_erase_dies.saturating_sub(1);
+                        }
+                    }
+                }
+                NfiOpCategory::Read => {}
+            }
+        }
     }
 
     #[inline]
     fn can_admit(&self, group: &PendingGroup) -> (bool, bool, bool) {
+        if !self.cfg.array_timing_blocks_issue {
+            return (true, false, false);
+        }
         let slots = group.cmds.len();
         let global_ok =
             self.global_inflight + slots <= self.cfg.max_global_cmds || self.global_inflight == 0;
@@ -562,7 +724,9 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             }
             let slots = self.incoming[i].cmds.len();
             let depth = self.die_ch_depth[die_idx];
-            let ch_ok = depth + slots <= self.cfg.max_die_channel_depth || depth == 0;
+            let ch_ok = !self.cfg.array_timing_blocks_issue
+                || depth + slots <= self.cfg.max_die_channel_depth
+                || depth == 0;
             if ch_ok {
                 if let Some(mut group) = self.incoming.remove(i) {
                     let enter_us = self.now_us.max(group.arrival_us);
@@ -728,12 +892,68 @@ impl<E: NfiExporter> FlowControlExporter<E> {
         self.die_stats[die_idx].sum_array_busy_us += group.op_busy_us;
         self.die_intervals[die_idx].on_start(bus_start, slots);
 
+        let op_cat = group.op_type.category();
+        let has_array_busy = group.op_busy_us > 0.0;
+        if has_array_busy {
+            match op_cat {
+                NfiOpCategory::Read => {
+                    if self.die_active_progs[die_idx] > 0 {
+                        self.same_die_read_during_prog += 1;
+                    }
+                    if self.die_active_erases[die_idx] > 0 {
+                        self.same_die_read_during_erase += 1;
+                    }
+                }
+                NfiOpCategory::Program => {
+                    if self.die_active_progs[die_idx] > 0 {
+                        self.same_die_prog_during_prog += 1;
+                    }
+                    if self.die_active_erases[die_idx] > 0 {
+                        self.same_die_write_during_erase += 1;
+                    }
+                    if self.die_active_progs[die_idx] == 0 {
+                        self.concurrent_prog_dies += 1;
+                        self.max_concurrent_prog_dies =
+                            self.max_concurrent_prog_dies.max(self.concurrent_prog_dies);
+                    }
+                    self.die_active_progs[die_idx] += 1;
+                }
+                NfiOpCategory::Erase => {
+                    if self.die_active_erases[die_idx] == 0 {
+                        self.concurrent_erase_dies += 1;
+                        self.max_concurrent_erase_dies =
+                            self.max_concurrent_erase_dies.max(self.concurrent_erase_dies);
+                    }
+                    self.die_active_erases[die_idx] += 1;
+                }
+            }
+        }
+
+        if self.timeline_spans.len() < self.capture_timeline_limit {
+            self.timeline_spans.push(TimelineSpan {
+                seq_id: group.first_seq_id,
+                die_idx,
+                die_label: self.die_stats[die_idx].die_label.clone(),
+                ch: ch as u16,
+                op_type: group.op_type.as_str().to_string(),
+                nand_cmd: group.nand_cmd.clone(),
+                cmd_source: group.source.as_str().to_string(),
+                slots,
+                issue_us: bus_start,
+                done_us,
+                bus_xfer_us: group.bus_xfer_us,
+                array_busy_us: group.op_busy_us,
+            });
+        }
+
         self.heap.push(CompletionEvent {
             done_us,
             ch,
             die_idx,
             seq_id: group.first_seq_id,
             slots,
+            op_cat,
+            has_array_busy,
         });
 
         for mut cmd in group.cmds {
@@ -899,8 +1119,93 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             };
         }
 
+        let ceil_pow2_min = |v: usize, min_v: usize| -> usize {
+            let x = v.max(min_v);
+            x.next_power_of_two()
+        };
+        let observed_peak_die_inflight = per_die.iter().map(|d| d.peak_inflight).max().unwrap_or(0);
+        let observed_peak_ch_depth = per_die.iter().map(|d| d.peak_ch_depth).max().unwrap_or(0);
+        let hotspot_die = per_die
+            .iter()
+            .max_by(|a, b| {
+                a.peak_inflight
+                    .cmp(&b.peak_inflight)
+                    .then_with(|| a.active_busy_us.total_cmp(&b.active_busy_us))
+            })
+            .map(|d| d.die_label.clone())
+            .unwrap_or_default();
+
+        let recommended_global_cap = ceil_pow2_min(self.peak_global_inflight, 64);
+        let recommended_die_cap = {
+            let base = observed_peak_die_inflight.max(18);
+            // Round up to nearest multiple of 18 (one 6-Plane TLC MP write group) for clean hardware sizing
+            base.div_ceil(18) * 18
+        };
+        let recommended_die_ch_depth = ceil_pow2_min(observed_peak_ch_depth.max(observed_peak_die_inflight), 32);
+
+        let mode_str = if self.cfg.array_timing_blocks_issue {
+            "active_backpressure"
+        } else {
+            "passive_observe"
+        };
+
+        let mut recommendations = Vec::new();
+        recommendations.push(format!(
+            "全局在飞峰值 {} 条 → 建议 NFI 全局命令池上限设为 {}（按 2 的幂次留余量）。",
+            self.peak_global_inflight, recommended_global_cap
+        ));
+        recommendations.push(format!(
+            "单 Die 最大重叠 {} 条（热点 {}）→ 建议单 Die 在飞上限设为 {}，FTL→NFI 单 Die 通道深度建议 {}。",
+            observed_peak_die_inflight,
+            if hotspot_die.is_empty() { "-" } else { &hotspot_die },
+            recommended_die_cap,
+            recommended_die_ch_depth
+        ));
+        if self.same_die_read_during_erase > 0 || self.same_die_write_during_erase > 0 {
+            recommendations.push(format!(
+                "检测到同 Die 擦除窗口（tBERS）内重叠 {} 次读、{} 次写 → 真实控制器建议启用 Erase Suspend 或按 Die 阻塞擦写冲突。",
+                self.same_die_read_during_erase, self.same_die_write_during_erase
+            ));
+        }
+        if self.same_die_read_during_prog > 0 {
+            recommendations.push(format!(
+                "检测到同 Die 编程窗口（tPROG/tCBSY）内重叠 {} 次读 → 建议结合读优先/Program Suspend 或 AIPR 错峰降低读尾延迟。",
+                self.same_die_read_during_prog
+            ));
+        }
+        if self.same_die_prog_during_prog > 0 {
+            recommendations.push(format!(
+                "检测到同 Die 并发叠写 {} 次 → 若未启用 Cache Program (8015)，建议在 NFI 侧限制单 Die 写并发。",
+                self.same_die_prog_during_prog
+            ));
+        }
+        if self.max_concurrent_prog_dies > 1 || self.max_concurrent_erase_dies > 1 {
+            recommendations.push(format!(
+                "最多 {} 个 Die 同时编程、{} 个 Die 同时擦除 → 多 Die 并行度良好，需关注电源峰值电流与 CH 总线带宽。",
+                self.max_concurrent_prog_dies, self.max_concurrent_erase_dies
+            ));
+        }
+
+        let inferred_policy = InferredFcPolicy {
+            mode: mode_str.to_string(),
+            observed_peak_global_inflight: self.peak_global_inflight,
+            observed_peak_die_inflight,
+            observed_max_concurrent_prog_dies: self.max_concurrent_prog_dies,
+            observed_max_concurrent_erase_dies: self.max_concurrent_erase_dies,
+            same_die_read_during_prog: self.same_die_read_during_prog,
+            same_die_read_during_erase: self.same_die_read_during_erase,
+            same_die_write_during_erase: self.same_die_write_during_erase,
+            same_die_prog_during_prog: self.same_die_prog_during_prog,
+            recommended_global_cap,
+            recommended_die_cap,
+            recommended_die_ch_depth,
+            hotspot_die,
+            recommendations,
+        };
+
         FlowControlStats {
             enabled: true,
+            array_timing_blocks_issue: self.cfg.array_timing_blocks_issue,
             timing_corner: self.cfg.timing_corner.as_str().to_string(),
             num_die_channels: self.die_channels.len(),
             max_die_channel_depth: self.cfg.max_die_channel_depth,
@@ -913,7 +1218,9 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             bypass_blocked_die: self.cfg.bypass_blocked_die,
             use_send_time: self.cfg.use_send_time,
             t_r_us: self.t_r_us,
+            t_r_partial_us: self.t_r_partial_us,
             t_prog_us: self.t_prog_us,
+            t_cbsy_us: self.t_cbsy_us,
             t_bers_us: self.t_bers_us,
             bus_xfer_read_us: self.cfg.bus_xfer_read_us,
             bus_xfer_prog_us: self.cfg.bus_xfer_prog_us,
@@ -935,6 +1242,7 @@ impl<E: NfiExporter> FlowControlExporter<E> {
             ftl: self.ftl_fc.clone(),
             per_channel,
             per_die,
+            inferred_policy,
         }
     }
 
@@ -954,6 +1262,11 @@ impl<E: NfiExporter> NfiExporter for FlowControlExporter<E> {
         if rel > self.cur_arrival_us {
             self.cur_arrival_us = rel;
         }
+    }
+
+    #[inline]
+    fn flush_barrier(&mut self) -> Result<()> {
+        self.inner.flush_barrier()
     }
 
     fn write_cmd(&mut self, cmd: &NfiCommand) -> Result<()> {
@@ -1003,6 +1316,8 @@ impl<E: NfiExporter> NfiExporter for FlowControlExporter<E> {
             ch,
             die_idx,
             source,
+            op_type: cmd.op_type,
+            nand_cmd: cmd.nand_cmd.clone(),
             arrival_us: self.cur_arrival_us,
             ch_enter_us: self.cur_arrival_us,
             op_busy_us,
@@ -1035,6 +1350,8 @@ impl<E: NfiExporter> NfiExporter for FlowControlExporter<E> {
                         ch,
                         die_idx,
                         source,
+                        op_type: first.op_type,
+                        nand_cmd: first.nand_cmd.clone(),
                         arrival_us: self.cur_arrival_us,
                         ch_enter_us: self.cur_arrival_us,
                         op_busy_us: 0.0,

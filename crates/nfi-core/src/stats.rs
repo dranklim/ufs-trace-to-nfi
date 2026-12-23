@@ -113,6 +113,10 @@ pub struct NfiStats {
     pub ftl_cmds: u64,
     pub ftl_erase_cmds: u64,
     pub ftl_dummy_prog_cmds: u64,
+    /// Partial Read commands emitted (4KB / 8KB within a 16KB page when `enable_partial_read` is on)
+    pub partial_read_cmds: u64,
+    /// Multi-plane Program groups upgraded to Cache Program (`8015`)
+    pub cache_prog_groups: u64,
     /// Bus data-out transfer phases (`05E0`), excluded from per-channel/CE/Die/Plane array ops
     pub bus_data_out_cmds: u64,
     pub op_counts: BTreeMap<String, u64>,
@@ -306,9 +310,14 @@ impl SimStats {
         let die_idx = ce_idx * self.dies_per_ce + die;
         let plane_global_idx = die_idx * self.planes_per_die + plane;
 
+        if cmd.op_type == NfiOpType::PartialRead {
+            self.nfi.partial_read_cmds += 1;
+        }
+
         if matches!(
             cmd.op_type,
             NfiOpType::AiprRead
+                | NfiOpType::PartialRead
                 | NfiOpType::SingleRead
                 | NfiOpType::MpReadMid
                 | NfiOpType::MpReadLast
@@ -379,6 +388,18 @@ impl SimStats {
     }
 
     /// Materialize serializable maps and skew percentages once after streaming completes.
+    /// Reclassify one `MP_PROG_LAST` (`8010`) group to `MP_PROG_CACHE` (`8015`) after cache-program chaining.
+    #[inline]
+    pub fn reclassify_mp_prog_to_cache(&mut self) {
+        let last_idx = NfiOpType::MpProgLast.as_index();
+        let cache_idx = NfiOpType::MpProgCache.as_index();
+        if self.op_counts_arr[last_idx] > 0 {
+            self.op_counts_arr[last_idx] -= 1;
+            self.op_counts_arr[cache_idx] += 1;
+            self.nfi.cache_prog_groups += 1;
+        }
+    }
+
     pub fn finalize(&mut self) {
         self.nfi.op_counts.clear();
         for op in NfiOpType::ALL {
@@ -491,12 +512,14 @@ impl SimStats {
             self.ftl.l2p_allocated_chunks,
         ));
         out.push_str(&format!(
-            "NFI Summary : total_cmds={} (HOST={}, FTL={} [erase={}, dummy={}], bus_data_out={}), mp_read_groups={}, mp_prog_groups={}, mp_erase_groups={}, ch_skew={:.2}%, ce_skew={:.2}%, die_skew={:.2}%\n",
+            "NFI Summary : total_cmds={} (HOST={}, FTL={} [erase={}, dummy={}], partial_read={}, cache_prog={}, bus_data_out={}), mp_read_groups={}, mp_prog_groups={}, mp_erase_groups={}, ch_skew={:.2}%, ce_skew={:.2}%, die_skew={:.2}%\n",
             self.nfi.total_cmds,
             self.nfi.host_cmds,
             self.nfi.ftl_cmds,
             self.nfi.ftl_erase_cmds,
             self.nfi.ftl_dummy_prog_cmds,
+            self.nfi.partial_read_cmds,
+            self.nfi.cache_prog_groups,
             self.nfi.bus_data_out_cmds,
             self.nfi.multiplane_read_groups,
             self.nfi.multiplane_prog_groups,
@@ -565,14 +588,17 @@ impl SimStats {
         }
         if let Some(ref fc) = self.flow_control {
             out.push_str(&format!(
-                "Flow Control ({}, die_ch={}x{}, nfi_global_cap={}, nfi_die_cap={}, tR={}us, tPROG={}us, tBERS={}us):\n",
+                "Flow Control ({}, {}, die_ch={}x{}, nfi_global_cap={}, nfi_die_cap={}, tR={}us, tRp={}us, tPROG={}us, tCBSY={}us, tBERS={}us):\n",
+                fc.inferred_policy.mode,
                 fc.timing_corner,
                 fc.num_die_channels,
                 fc.max_die_channel_depth,
                 fc.max_global_cmds,
                 fc.max_die_cmds,
                 fc.t_r_us,
+                fc.t_r_partial_us,
                 fc.t_prog_us,
+                fc.t_cbsy_us,
                 fc.t_bers_us,
             ));
             out.push_str(&format!(
@@ -628,6 +654,12 @@ impl SimStats {
                     ch.hidden_busy_us / 1000.0,
                     ch.avg_parallelism,
                 ));
+            }
+            if !fc.inferred_policy.recommendations.is_empty() {
+                out.push_str("Inferred NFI Flow-Control Policy:\n");
+                for rec in &fc.inferred_policy.recommendations {
+                    out.push_str(&format!("  * {rec}\n"));
+                }
             }
         }
         if !self.segments.is_empty() {

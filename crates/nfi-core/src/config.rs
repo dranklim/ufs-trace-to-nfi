@@ -272,6 +272,12 @@ pub struct FtlConfig {
     pub flush_pad_dummy: bool,
     #[serde(default)]
     pub emit_read_data_out: bool,
+    /// Enable Partial Read (`PARTIAL_READ`) when reading 4KB or 8KB inside a 16KB page.
+    #[serde(default)]
+    pub enable_partial_read: bool,
+    /// Enable Cache Program (`8015` / `MP_PROG_CACHE`) for consecutive chainable MP writes on the same Die.
+    #[serde(default)]
+    pub enable_cache_program: bool,
 }
 
 fn default_ftl_mode() -> String {
@@ -322,9 +328,13 @@ pub struct OpcodeConfig {
     pub program_multiplane_mid: String,
     #[serde(default = "default_mp_page_end")]
     pub program_multiplane_page_end: String,
+    #[serde(default = "default_mp_prog_cache")]
+    pub program_multiplane_cache: String,
     pub program_multiplane_last: String,
     #[serde(default = "default_read_aipr")]
     pub read_aipr: String,
+    #[serde(default = "default_read_partial")]
+    pub read_partial: String,
     pub read_single: String,
     pub read_multiplane_mid: String,
     pub read_multiplane_last: String,
@@ -338,7 +348,15 @@ fn default_mp_page_end() -> String {
     "801A".to_string()
 }
 
+fn default_mp_prog_cache() -> String {
+    "8015".to_string()
+}
+
 fn default_read_aipr() -> String {
+    "0030".to_string()
+}
+
+fn default_read_partial() -> String {
     "0030".to_string()
 }
 
@@ -465,8 +483,10 @@ impl SimConfig {
             ("program_single", &op.program_single),
             ("program_multiplane_mid", &op.program_multiplane_mid),
             ("program_multiplane_page_end", &op.program_multiplane_page_end),
+            ("program_multiplane_cache", &op.program_multiplane_cache),
             ("program_multiplane_last", &op.program_multiplane_last),
             ("read_aipr", &op.read_aipr),
+            ("read_partial", &op.read_partial),
             ("read_single", &op.read_single),
             ("read_multiplane_mid", &op.read_multiplane_mid),
             ("read_multiplane_last", &op.read_multiplane_last),

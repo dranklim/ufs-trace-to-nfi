@@ -168,6 +168,7 @@ impl FtlEngine {
                         seg_tracker,
                     )?;
                 }
+                exporter.flush_barrier()?;
             }
         }
         Ok(())
@@ -317,11 +318,17 @@ impl FtlEngine {
                 for ((ch, ce, die, block, gppa_page, blk_type), plane_map) in groups {
                     for (plane, agg) in plane_map {
                         let group_id = self.cmd_gen.alloc_mp_group();
+                        let read_kb = agg.unit_count as u16 * self.cfg.nand.mapping_unit_kb;
+                        let op_type = if self.cfg.ftl.enable_partial_read && read_kb <= 8 {
+                            NfiOpType::PartialRead
+                        } else {
+                            NfiOpType::AiprRead
+                        };
                         let cmd = self.cmd_gen.build_cmd(
                             line_index,
                             tag,
                             segment_id,
-                            NfiOpType::AiprRead,
+                            op_type,
                             group_id,
                             blk_type,
                             ch,
